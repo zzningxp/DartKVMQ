@@ -123,5 +123,11 @@ class KvarnMethod(GroupedOnlineMethod):
         # paper App. D accounting: 2 bits + two FP8 scales (one absorbs the
         # VarN scale into the RTN scale) + one FP16 zero-point, per group of
         # G elements -> 2 + 32/G (2.25 at G=128; paper headline "2.3")
-        bpe = 2 + (8 * 2 + 16) / self.G
-        return {"bpe_k": bpe, "bpe_v": bpe, "fp16_eq_tokens_per_head": None}
+        from ..quant.accounting import fields, meta_bpw
+        bpe = 2 + (8 * 2 + 16) / self.G          # paper App. D accounting
+        return {"bpe_k": bpe, "bpe_v": bpe,
+                "fp16_eq_tokens_per_head": None,
+                **fields(2.0, meta_bpw(2, "fp32", self.G),
+                         getattr(self, "S", 0) + self.G // 2),
+                # official KVarN store asserts 4-bit; 2-bit is our extension
+                "official_config": self.bits_k == 4}

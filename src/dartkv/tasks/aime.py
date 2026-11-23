@@ -21,11 +21,37 @@ _ANS_RE = re.compile(r"final answer|answer is")
 class AimeTask:
     name = "aime"
 
-    def __init__(self, year: str = "2024", seed: int = 20260604):
-        from datasets import load_dataset
-        self.ds = load_dataset("HuggingFaceH4/aime_2024", split="train")
+    def __init__(self, year: str = "2024", seed: int = 20260604,
+                 official_dir: str | None = None):
+        # official_dir: PM-KVQ's datasets/aime (I/II .tex + answers.csv).
+        # Phase A must use exactly these files; the HF mirror differs in
+        # whitespace (534 vs 520 chars for problem 1).
+        self.official_dir = official_dir
+        if official_dir is None:
+            from datasets import load_dataset
+            self.ds = load_dataset("HuggingFaceH4/aime_2024", split="train")
 
     def samples(self, n: int):
+        if self.official_dir:
+            import os
+            import pandas as pd
+            out = []
+            for subset in ("aime_2024_I", "aime_2024_II"):
+                base = os.path.join(self.official_dir, subset)
+                answers = pd.read_csv(os.path.join(base, "answers.csv"))[
+                    "answer"].tolist()
+                for i in range(1, 16):
+                    with open(os.path.join(base, "problems",
+                                           f"{i}.tex")) as f:
+                        problem = f.read()
+                    idx = 15 * (0 if subset.endswith("_I") else 1) + i - 1
+                    out.append({"prompt": _TEMPLATE.format(problem=problem),
+                                "answer": str(int(answers[i - 1])),
+                                "meta": {"id": idx, "subset": subset,
+                                         "problem": i}})
+                    if len(out) >= min(n, 30):
+                        return out
+            return out[:n]
         out = []
         for i, row in enumerate(self.ds):
             if len(out) >= min(n, len(self.ds)):

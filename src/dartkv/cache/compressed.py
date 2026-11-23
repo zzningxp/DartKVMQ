@@ -17,7 +17,7 @@ from ..methods.base import CompressionMethod, RunContext
 
 class CompressedCache(DynamicCache):
     def __init__(self, method: CompressionMethod, model_config=None,
-                 skip_layers: int = 0):
+                 skip_layers: int = 0, prefill_raw: bool = True):
         super().__init__(config=model_config)
         self._config_ref = model_config
         self.method = method
@@ -28,6 +28,14 @@ class CompressedCache(DynamicCache):
         self._pass_count = 0
         self._seen: dict[int, int] = {}
         self._ctx_ready = False
+        # Official online methods (KVarN/SKVQ/PM-KVQ) run the first prefill
+        # chunk's attention on RAW K/V and only write the quantized copy to
+        # their cache store; quantized reads start at decode. Our old path
+        # returned dequantized K/V during prefill, a systematic pessimism on
+        # long prompts (audit 2026-11-20, docs/reimplementation-vs-official).
+        self.prefill_raw = bool(prefill_raw)
+        self.chunked_prefill = False
+        self._warned_chunked = False
 
     def _ensure_ctx(self, k):
         if self._ctx_ready:
@@ -60,7 +68,8 @@ class CompressedCache(DynamicCache):
             self.method.on_pass_end(kind)
             self._pass_count += 1
         self._last_layer = layer_idx
-        self._seen[layer_idx] = self._seen.get(layer_idx, 0) + key_states.shape[2]
+        prev_seen = self._seen.get(layer_idx, 0)
+        self._seen[layer_idx] = prev_seen + key_states.shape[2]
         if layer_idx in self._skip:
             prev = self._raw.get(layer_idx)
             if prev is None:
@@ -70,8 +79,25 @@ class CompressedCache(DynamicCache):
                     torch.cat([prev[0], key_states], dim=2),
                     torch.cat([prev[1], value_states], dim=2))
             return self._raw[layer_idx]
+        # chunked prefill v2: capture the dequantized PAST before appending
+        # the current chunk, then feed attention "dequant past + raw current"
+        past_kv = None
+        if (self._pass_count == 0 and self.prefill_raw and prev_seen > 0):
+            past_kv = self.method.get_cache(layer_idx)
         self.method.ingest(layer_idx, key_states, value_states,
                            is_first_pass=self._pass_count == 0)
+        if self._pass_count == 0 and self.prefill_raw:
+            if past_kv is None:
+                # first (and normally only) prefill chunk: attention sees
+                # raw K/V; the quantized cache is written for decode only
+                return key_states, value_states
+            self.chunked_prefill = True
+            if not self._warned_chunked:
+                self._warned_chunked = True
+                print("  [cache] chunked prefill: dequantized past + raw "
+                      "current (verified v2 path)", flush=True)
+            return (torch.cat([past_kv[0], key_states], dim=2),
+                    torch.cat([past_kv[1], value_states], dim=2))
         return self.method.get_cache(layer_idx)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:

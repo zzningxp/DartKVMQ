@@ -52,7 +52,9 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--method", default="full",
                     choices=["full", "kivi", "kvarn", "kvarn_h", "skvq",
-                             "rdkv", "pmkvq", "pmkvq_seg", "pmkvq_read", "pmkvq_input"])
+                             "rdkv", "pmkvq", "pmkvq_seg", "pmkvq_read", "pmkvq_input",
+                             "tqkivi", "oscar", "oscar_recent",
+                             "pmkvq_official"])
     ap.add_argument("--requant-mode", default="cascade",
                     choices=["cascade", "direct"],
                     help="pmkvq only: official code-domain halving ladder "
@@ -75,6 +77,33 @@ def main():
     ap.add_argument("--seg-g", type=int, default=128,
                     help="pmkvq_seg/read: segment size cap (finer = finer "
                          "degradation granularity)")
+    ap.add_argument("--oscar-rot", default="configs/oscar/oscar_rot.pt",
+                    help="oscar: rotation .pt from calibrate_oscar.py")
+    ap.add_argument("--oscar-k-rot", default="", help="oscar_recent: K rotation")
+    ap.add_argument("--oscar-v-rot", default="", help="oscar_recent: V rotation")
+    ap.add_argument("--oscar-sink", type=int, default=64,
+                    help="oscar_recent: raw prefix tokens (official 64)")
+    ap.add_argument("--oscar-recent", type=int, default=256,
+                    help="oscar_recent: raw recent tokens (official 256)")
+    ap.add_argument("--oscar-codec", default="int2", choices=["int2", "tq"],
+                    help="oscar: backend after the rotation — 'int2' paper "
+                         "backend or 'tq' (norm+Lloyd-Max, our law)")
+    ap.add_argument("--oscar-clip", type=float, default=0.999,
+                    help="oscar: percentile clip")
+    ap.add_argument("--oscar-k-clip", type=float, default=0.96,
+                    help="oscar_recent: K token-wise clip (official 0.96)")
+    ap.add_argument("--oscar-v-clip", type=float, default=0.92,
+                    help="oscar_recent: V token-wise clip (official 0.92)")
+    ap.add_argument("--oscar-k-bits", type=int, default=None,
+                    help="oscar_recent: K middle bit width (default: --bits)")
+    ap.add_argument("--oscar-v-bits", type=int, default=None,
+                    help="oscar_recent: V middle bit width (default: --bits)")
+    ap.add_argument("--tq-k-rot", default="d", choices=["d", "none", "token", "channel-rtn"],
+                    help="tqkivi K axis: 'd' per-token + head_dim rotation, "
+                         "'none' per-channel + LM no rotation, 'token' "
+                         "per-channel + token-axis rotation (negative ctrl)")
+    ap.add_argument("--tq-levels", default="lm", choices=["lm", "uniform"],
+                    help="tqkivi: lm codebook or uniform RTN levels after rotation")
     ap.add_argument("--read-half-life", type=float, default=0.0,
                     help="pmkvq_read: decay half-life in decode steps for "
                          "the read counter (0 = raw cumulative reads)")
@@ -88,6 +117,21 @@ def main():
                     help="pmkvq_input: spread before deepening — within a "
                          "bits tier degrade most-used first, but no segment "
                          "drops a second rung until all dropped one")
+    ap.add_argument("--kv-split", action="store_true",
+                    help="pmkvq_seg: K/V differentiated degradation — "
+                         "spend V's width first, K only after V hits its "
+                         "floor (2026-11-17 attribution-driven design)")
+    ap.add_argument("--min-bits-k", type=int, default=4,
+                    help="pmkvq_seg kv-split: K's minimum width")
+    ap.add_argument("--min-bits-v", type=int, default=2,
+                    help="pmkvq_seg kv-split: V's minimum width")
+    ap.add_argument("--v-oneshot", action="store_true",
+                    help="pmkvq_seg kv-split tq: V rides fp16 and jumps "
+                         "directly to its floor on first trigger (avoids "
+                         "the non-nested-levels chained requant tax)")
+    ap.add_argument("--v-codec", default="rtn", choices=["rtn", "tq"],
+                    help="pmkvq_seg kv-split: V quantizer — rtn uniform or "
+                         "tq (rotation+Lloyd-Max; the 2-bit codebook law)")
     ap.add_argument("--beta", type=float, default=1.0,
                     help="pmkvq_seg/read: trigger at beta*budget "
                          "(proactive scheduling; 1.0 = reactive)")
@@ -99,9 +143,17 @@ def main():
                          "applies official smooth-attention weight surgery "
                          "k_proj/=lam, q_proj*=lam before the run")
     ap.add_argument("--pmkvq-lam-alpha", type=float, default=0.5)
+    ap.add_argument("--gpqa-variant", default="diamond",
+                    choices=["diamond", "main"])
+    ap.add_argument("--gpqa-num-examples", type=int, default=None,
+                    help="restrict GPQA to N examples (simple-evals rng.sample)")
+    ap.add_argument("--aime-official", default=None,
+                    help="Phase A: path to external/PM-KVQ/datasets/aime "
+                         "(I/II .tex + answers.csv)")
     ap.add_argument("--task", default="line_retrieval",
                     choices=["line_retrieval", "ifeval", "longbench",
-                             "math500", "gsm8k", "fail_exam", "aime"])
+                             "math500", "gsm8k", "fail_exam", "aime",
+                             "gpqa"])
     ap.add_argument("--datasets", type=str, nargs="+", default=None,
                     help="longbench dataset names (default: EN16)")
     ap.add_argument("--max-len", type=int, default=32768,
@@ -140,6 +192,13 @@ def main():
     ap.add_argument("--rtn-quantile", type=float, default=0.0,
                     help="KVarN percentile-range RTN q (official "
                          "KVARN_RTN_QUANTILE; 0 = min/max like the paper)")
+    ap.add_argument("--kv-budget-mb", type=float, default=8.0,
+                    help="pmkvq_official: per-layer KV budget in MB "
+                         "(paper Qwen-7B 2-bit: 8MB)")
+    ap.add_argument("--pmkvq-sink", type=int, default=1,
+                    help="pmkvq_official: sink tokens kept at 16-bit")
+    ap.add_argument("--pmkvq-window", type=int, default=128,
+                    help="pmkvq_official: sliding window tokens at 16-bit")
     ap.add_argument("--budget", type=int, default=1024,
                     help="RDKV budget n: FP16-equivalent tokens per layer "
                          "(paper axis {64,128,256,512,1024,2048})")
@@ -162,6 +221,26 @@ def main():
     ap.add_argument("--tag", default=None)
     ap.add_argument("--no-chat", action="store_true",
                     help="raw completion prompt (skip chat template)")
+    ap.add_argument("--prefill-raw", dest="prefill_raw", action="store_true",
+                    default=True,
+                    help="online methods: prefill attention on raw K/V "
+                         "(official semantics); --no-prefill-raw restores "
+                         "the legacy dequantized-prefill path")
+    ap.add_argument("--no-prefill-raw", dest="prefill_raw",
+                    action="store_false",
+                    help="legacy path: prefill attention reads the "
+                         "dequantized cache (results marked legacy)")
+    ap.add_argument("--repeats", type=int, default=1,
+                    help="responses per sample with seed+rep (AIME paper: 16)")
+    ap.add_argument("--param-dtype", default="fp32",
+                    choices=["fp32", "fp16", "bf16"],
+                    help="scale/zero dtype (A-phase: match the official "
+                         "stack; default fp32 = historical results)")
+    ap.add_argument("--phase", default="B", choices=["A", "B"],
+                    help="A = strict paper reproduction config; "
+                         "B = project protocol (default)")
+    ap.add_argument("--official-config", action="store_true",
+                    help="this run uses the official method configuration")
     ap.add_argument("--greedy", action="store_true",
                     help="force do_sample=False (true greedy)")
     ap.add_argument("--thinking", action="store_true",
@@ -218,7 +297,10 @@ def main():
                     * q_scale.reshape(-1)
         print(f"lambda surgery applied: {args.pmkvq_lam} "
               f"(alpha={args.pmkvq_lam_alpha})")
-    print(f"model {args.model} on {model.device}")
+    from dartkv.quant.uniform import set_param_dtype
+    set_param_dtype(args.param_dtype)
+    print(f"model {args.model} on {model.device} "
+          f"(param_dtype={args.param_dtype})")
 
     method_kw = dict(bits=args.bits, group=args.group, sink=args.sink,
                      varn_iters=args.varn_iters,
@@ -229,10 +311,25 @@ def main():
                      init_bits=args.init_bits,
                      min_bits=args.min_bits, shrink=args.shrink,
                      shrink_frac=args.shrink_frac, k_axis=args.k_axis,
-                     seg_g=args.seg_g, read_half_life=args.read_half_life,
+                     seg_g=args.seg_g, kv_budget_mb=args.kv_budget_mb,
+                     pmkvq_sink=args.pmkvq_sink,
+                     pmkvq_window=args.pmkvq_window,
+                     oscar_rot=args.oscar_rot,
+                     oscar_k_rot=args.oscar_k_rot,
+                     oscar_v_rot=args.oscar_v_rot,
+                     oscar_sink=args.oscar_sink,
+                     oscar_recent=args.oscar_recent,
+                     oscar_k_clip=args.oscar_k_clip,
+                     oscar_v_clip=args.oscar_v_clip,
+                     oscar_k_bits=args.oscar_k_bits,
+                     oscar_v_bits=args.oscar_v_bits,
+                     oscar_clip=args.oscar_clip, oscar_codec=args.oscar_codec, tq_k_rot=args.tq_k_rot, tq_levels=args.tq_levels,
+                     read_half_life=args.read_half_life,
                      read_damage=args.read_damage, read_invert=args.read_invert,
                      uniform_depth=args.uniform_depth,
-                     beta=args.beta, evict=args.evict)
+                     beta=args.beta, evict=args.evict,
+                     kv_split=args.kv_split, min_bits_k=args.min_bits_k,
+                     min_bits_v=args.min_bits_v, v_codec=args.v_codec, v_oneshot=args.v_oneshot)
     if args.bits_k is not None or args.bits_v is not None:
         # K/V asymmetric ablation: make_method takes bits (mean) for
         # dispatch; pass through explicit kwargs for methods that accept them
@@ -260,9 +357,16 @@ def main():
             args.max_new = 8192  # paper: 8192 for Qwen3 thinking
     elif args.task == "aime":
         from dartkv.tasks.aime import AimeTask
-        runs = [("2024", AimeTask())]
+        runs = [("2024", AimeTask(official_dir=args.aime_official))]
         if args.max_new == 32:
             args.max_new = 16384
+    elif args.task == "gpqa":
+        from dartkv.tasks.gpqa import GpqaTask
+        runs = [("diamond", GpqaTask(
+            variant=args.gpqa_variant,
+            num_examples=args.gpqa_num_examples))]
+        if args.max_new == 32:
+            args.max_new = 32768
     elif args.task == "gsm8k":
         from dartkv.tasks.gsm8k import GSM8KTask
         runs = [("all", GSM8KTask())]
@@ -320,7 +424,12 @@ def main():
                           max_new=max_new, gen_over=gen_over,
                           seed=args.seed, method_kw=method_kw,
                           prompter=run_prompter,
-                          skip_layers=args.skip_layers)
+                          skip_layers=args.skip_layers,
+                          prefill_raw=args.prefill_raw,
+                          phase=args.phase,
+                          official_config=args.official_config,
+                          param_dtype=args.param_dtype,
+                          repeats=args.repeats)
         if args.task == "line_retrieval":
             report["summary"]["lines"] = L
         if args.task == "longbench":

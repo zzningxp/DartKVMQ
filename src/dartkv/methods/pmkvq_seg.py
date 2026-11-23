@@ -14,7 +14,7 @@ Two knobs the official design does not have (F3/F1 follow-ups):
                       groups (raw staging buffer until 128 tokens, open
                       tail stays fp16 — KIVI open-group semantics); V stays
                       per-token. Tests F1's axis attribution on the same
-                      harness: if this rescues the 2-bit Llama collapse,
+                      评测框架: if this rescues the 2-bit Llama collapse,
                       the axis (not the ladder) is the cause.
 
 Storage: middle = ordered segments; token-axis segments merge when they
@@ -30,17 +30,29 @@ import torch
 from ..quant.uniform import quantize_asym
 from .base import CompressionMethod, RunContext
 from .pmkvq import _halve_codes
+from ..quant.turbo import tq_quantize, tq_dequant
 
 
 class _Seg:
-    __slots__ = ("kq", "vq", "ks", "kz", "vs", "vz", "bits", "t",
-                 "abs_start", "abs_end", "err")
+    __slots__ = ("kq", "vq", "ks", "kz", "vs", "vz", "bits", "bits_k",
+                 "bits_v", "t", "abs_start", "abs_end", "err", "vtq",
+                 "vraw")
 
     def __init__(self, kq, vq, ks, kz, vs, vz, bits):
         self.kq, self.vq = kq, vq
         self.ks, self.kz, self.vs, self.vz = ks, kz, vs, vz
-        self.bits, self.t = bits, int(kq.shape[2])
+        self.bits = bits                # tier when K/V share width
+        self.bits_k = bits              # K/V differentiated degradation:
+        self.bits_v = bits              # separate width tracking (2026-11-17)
+        self.t = int(kq.shape[2])
         self.err = None          # per-token quant-error proxy (damage sched)
+        self.vtq = None          # TQ-coded V (v_codec='tq'): dict from
+                                 # tq_quantize; vq/vs/vz unused in that mode
+        self.vraw = None         # v_oneshot: fp16 source kept until the
+                                 # first V-halving, then quantized DIRECTLY
+                                 # to the target width (non-nested LM levels
+                                 # make chained re-quantization pay an error
+                                 # tax each rung — 0.700->0.600 measured)
 
 
 class PmKvqSegMethod(CompressionMethod):
@@ -51,7 +63,10 @@ class PmKvqSegMethod(CompressionMethod):
                  n_window: int = 128, init_bits: int = 16, min_bits: int = 2,
                  shrink: str = "layer", shrink_frac: float = 0.25,
                  k_axis: str = "token", seg_g: int = 128,
-                 beta: float = 1.0, evict: bool = False, **kw):
+                 beta: float = 1.0, evict: bool = False,
+                 kv_split: bool = False, min_bits_k: int = 4,
+                 min_bits_v: int = 2, v_codec: str = "rtn",
+                 v_oneshot: bool = False, **kw):
         super().__init__(**kw)
         self.G = seg_g   # channel-axis seal size / gradual segment cap
         self.n = budget_tokens
@@ -67,6 +82,18 @@ class PmKvqSegMethod(CompressionMethod):
         assert 0.5 <= beta <= 1.0
         self.beta = float(beta)
         self.evict = bool(evict)
+        # K/V differentiated degradation (design round 4, 2026-11-17):
+        # under pressure spend V's bits FIRST (V@2 nearly free on CoT),
+        # only touch K after V reached its floor (K fragile on long CoT);
+        # per-tensor minimum widths (K>=4, V>=2 by default)
+        self.kv_split = bool(kv_split)
+        self.min_bits_k, self.min_bits_v = min_bits_k, min_bits_v
+        # v_codec='tq': V uses TurboQuant (rotation + Lloyd-Max) — the
+        # 2-bit-codebook law applies to V too: framework RTN V@2 cost
+        # ~15 pts (kv K4V2 0.55 vs tqkivi V@2 0.80, 2026-11-18 probe)
+        assert v_codec in ("rtn", "tq")
+        self.v_codec = v_codec
+        self.v_oneshot = bool(v_oneshot and v_codec == "tq")
         self._sink: dict[int, tuple] = {}
         self._win: dict[int, tuple] = {}
         self._stage: dict[int, tuple] = {}     # channel-axis raw staging
@@ -82,7 +109,8 @@ class PmKvqSegMethod(CompressionMethod):
         """Per-head stored bits of one segment (K params axis-dependent)."""
         D = self.ctx.head_dim
         kp = s.t * 2 * 16 if self.k_axis == "token" else D * 2 * 16
-        return 2 * s.t * D * s.bits + kp + s.t * 2 * 16
+        kv = (s.bits_k + s.bits_v) if self.kv_split else 2 * s.bits
+        return s.t * D * kv + kp + s.t * 2 * 16
 
     def _layer_bits(self, l: int) -> int:
         H = self.ctx.num_kv_heads
@@ -118,8 +146,21 @@ class PmKvqSegMethod(CompressionMethod):
     def _capture_token(self, k, v, bits: int) -> _Seg:
         kq, ks, kz = quantize_asym(k, bits, dim=-1, group_size=None)
         vq, vs, vz = quantize_asym(v, bits, dim=-1, group_size=None)
-        return _Seg(kq.to(torch.int32), vq.to(torch.int32), ks, kz, vs, vz,
-                    bits)
+        seg = _Seg(kq.to(torch.int32), vq.to(torch.int32), ks, kz, vs, vz,
+                   bits)
+        if self.v_codec == "tq":
+            if self.v_oneshot:
+                seg.vraw = v            # ride fp16; quantize once at trigger
+            else:
+                seg.vtq = tq_quantize(v, bits, seed=7)
+        return seg
+
+    def _v_dequant(self, s: _Seg):
+        if s.vraw is not None:
+            return s.vraw
+        if s.vtq is not None:
+            return tq_dequant(s.vtq)
+        return s.vs * s.vq.float() + s.vz
 
     def _capture_channel(self, k, v, bits: int) -> _Seg:
         kq, ks, kz = quantize_asym(k, bits, dim=2, group_size=None)
@@ -137,14 +178,13 @@ class PmKvqSegMethod(CompressionMethod):
         # a FRACTION of the middle (a single merged segment would force
         # whole-middle halving — found in overnight 2026-11-15 run)
         cap = 10**9 if self.shrink == "layer" else self.G
-        if (last is not None and last.bits == seg.bits
+        if (last is not None and last.bits_k == seg.bits_k
+                and last.bits_v == seg.bits_v
                 and last.t + seg.t <= cap):
             last.kq = torch.cat([last.kq, seg.kq], dim=2)
-            last.vq = torch.cat([last.vq, seg.vq], dim=2)
             last.ks = torch.cat([last.ks, seg.ks], dim=2)
             last.kz = torch.cat([last.kz, seg.kz], dim=2)
-            last.vs = torch.cat([last.vs, seg.vs], dim=2)
-            last.vz = torch.cat([last.vz, seg.vz], dim=2)
+            self._vcat(last, seg)
             last.t += seg.t
         else:
             segs.append(seg)
@@ -171,15 +211,64 @@ class PmKvqSegMethod(CompressionMethod):
             for i0 in range(0, k.shape[2], step):
                 seg = self._capture_token(k[:, :, i0:i0 + step],
                                           v[:, :, i0:i0 + step], 16)
-                seg.kq, seg.vq, seg.ks, seg.vs, seg.bits = self._ladder(
-                    seg.kq, seg.vq, seg.ks, seg.vs, 16, tgt)
+                if seg.vtq is not None:
+                    seg.kq, seg.vq, seg.ks, seg.vs, seg.bits = self._ladder(
+                        seg.kq, seg.vq, seg.ks, seg.vs, 16, tgt)
+                    if tgt < 16:      # TQ V: non-nested levels, re-quantize
+                        seg.vtq = tq_quantize(tq_dequant(seg.vtq), tgt, seed=7)
+                    seg.bits_k = seg.bits_v = seg.bits
+                else:
+                    seg.kq, seg.vq, seg.ks, seg.vs, seg.bits = self._ladder(
+                        seg.kq, seg.vq, seg.ks, seg.vs, 16, tgt)
                 self._append_seg(l, seg)
+
+    @staticmethod
+    def _vcat(last: _Seg, s: _Seg):
+        """Concat V storage across a merge (RTN or TQ coded)."""
+        if last.vraw is not None and s.vraw is not None:
+            last.vraw = torch.cat([last.vraw, s.vraw], dim=2)
+        elif last.vtq is not None and s.vtq is not None:
+            a, b = last.vtq, s.vtq
+            if a.get("codes") is None:          # 16-bit raw passthrough
+                a["raw"] = torch.cat([a["raw"], b["raw"]], dim=2)
+            else:
+                a["codes"] = torch.cat([a["codes"], b["codes"]], dim=2)
+                a["norms"] = torch.cat([a["norms"], b["norms"]], dim=2)
+        else:
+            last.vq = torch.cat([last.vq, s.vq], dim=2)
+            last.vs = torch.cat([last.vs, s.vs], dim=2)
+            last.vz = torch.cat([last.vz, s.vz], dim=2)
 
     def _halve_seg(self, s: _Seg):
         s.kq, f = _halve_codes(s.kq, s.bits)
         s.vq, _ = _halve_codes(s.vq, s.bits)
         s.ks, s.vs = s.ks * f, s.vs * f
         s.bits //= 2
+        s.bits_k = s.bits_v = s.bits
+
+    def _halve_v(self, s: _Seg):
+        """Differentiated degradation: spend V's width first."""
+        if s.vraw is not None:           # oneshot: raw -> floor, no chain
+            s.vtq = tq_quantize(s.vraw, self.min_bits_v, seed=7)
+            s.vraw = None
+            s.bits_v = self.min_bits_v
+            s.bits = max(s.bits_k, s.bits_v)
+            return
+        if s.vtq is not None:            # TQ V: re-quantize dequantized
+            vd = tq_dequant(s.vtq)
+            s.vtq = tq_quantize(vd, s.bits_v // 2, seed=7)
+        else:
+            s.vq, f = _halve_codes(s.vq, s.bits_v)
+            s.vs = s.vs * f
+        s.bits_v //= 2
+        s.bits = max(s.bits_k, s.bits_v)
+
+    def _halve_k(self, s: _Seg):
+        """K only after V reached its floor."""
+        s.kq, f = _halve_codes(s.kq, s.bits_k)
+        s.ks = s.ks * f
+        s.bits_k //= 2
+        s.bits = max(s.bits_k, s.bits_v)
 
     def _evict_order(self, segs):
         """Default eviction order: oldest first (newest for 'newest')."""
@@ -211,6 +300,9 @@ class PmKvqSegMethod(CompressionMethod):
         segs = self._segs.get(l, [])
         T = sum(s.t for s in segs)
         guard = 0
+        if self.kv_split:
+            self._trigger_kv(l, segs)
+            return
         while self._layer_bits(l) > self.beta * self._budget_bits():
             cand = [i for i, s in enumerate(segs) if s.bits > self.min_bits]
             if not cand:
@@ -239,7 +331,8 @@ class PmKvqSegMethod(CompressionMethod):
                 merged: list[_Seg] = []
                 for s in segs:
                     last = merged[-1] if merged else None
-                    if (last is not None and last.bits == s.bits
+                    if (last is not None and last.bits_k == s.bits_k
+                            and last.bits_v == s.bits_v
                             and last.t + s.t <= cap):
                         last.kq = torch.cat([last.kq, s.kq], dim=2)
                         last.vq = torch.cat([last.vq, s.vq], dim=2)
@@ -253,6 +346,65 @@ class PmKvqSegMethod(CompressionMethod):
                 self._segs[l] = segs = merged
             guard += 1
             assert guard < 200, "seg shrink runaway"
+
+    def _trigger_kv(self, l: int, segs):
+        """K/V differentiated degradation order: V's bits first; K only
+        after every segment's V sits at min_bits_v. Motivated by the
+        2026-11-17 attribution (V@2 nearly free on CoT; uniform at-entry
+        per-token K kills long decode at any width)."""
+        guard = 0
+        while self._layer_bits(l) > self.beta * self._budget_bits():
+            moved = False
+            cand_v = [i for i, s in enumerate(segs) if s.bits_v > self.min_bits_v]
+            if cand_v:
+                for i in cand_v:
+                    pre = segs[i].bits_v
+                    self._halve_v(segs[i])
+                    self.events.append({"at_token": self._seen[l], "layer": l,
+                                        "from": pre, "to": segs[i].bits_v,
+                                        "n_tok": segs[i].t, "mode": "kv_v"})
+                    moved = True
+            else:
+                cand_k = [i for i, s in enumerate(segs) if s.bits_k > self.min_bits_k]
+                if not cand_k:
+                    if self.evict and segs and self._evict_step(l, segs):
+                        continue
+                    break
+                for i in cand_k:
+                    pre = segs[i].bits_k
+                    self._halve_k(segs[i])
+                    self.events.append({"at_token": self._seen[l], "layer": l,
+                                        "from": pre, "to": segs[i].bits_k,
+                                        "n_tok": segs[i].t, "mode": "kv_k"})
+                    moved = True
+            if not moved:
+                break
+            if self.k_axis == "token" and self.shrink == "layer":
+                self._merge_segs(l)
+            guard += 1
+            assert guard < 400, "kv split runaway"
+
+    def _merge_segs(self, l: int):
+        segs = self._segs.get(l, [])
+        cap = 10**9 if self.shrink == "layer" else self.G
+        merged: list[_Seg] = []
+        for s in segs:
+            last = merged[-1] if merged else None
+            same = (last is not None and last.bits_k == s.bits_k
+                    and last.bits_v == s.bits_v)
+            if same and last.t + s.t <= cap:
+                if getattr(s, "abs_end", None) is not None:
+                    last.abs_end = s.abs_end
+                if last.err is not None and s.err is not None:
+                    last.err = torch.cat([last.err, s.err])
+                last.kq = torch.cat([last.kq, s.kq], dim=2)
+                last.ks = torch.cat([last.ks, s.ks], dim=2)
+                last.kz = torch.cat([last.kz, s.kz], dim=2)
+                self._vcat(last, s)
+                last.t += s.t
+            else:
+                merged.append(s)
+        self._segs[l] = merged
 
     # -- CompressionMethod API --------------------------------------------
     def ingest(self, layer_idx: int, k, v, is_first_pass: bool):
@@ -285,7 +437,7 @@ class PmKvqSegMethod(CompressionMethod):
             parts_v.append(self._sink[layer_idx][1])
         for s in self._segs.get(layer_idx, []):
             parts_k.append((s.ks * s.kq.float() + s.kz).to(dt))
-            parts_v.append((s.vs * s.vq.float() + s.vz).to(dt))
+            parts_v.append(self._v_dequant(s).to(dt))
         if layer_idx in self._stage:                  # newer than sealed
             parts_k.append(self._stage[layer_idx][0])
             parts_v.append(self._stage[layer_idx][1])
@@ -311,4 +463,5 @@ class PmKvqSegMethod(CompressionMethod):
         tot_elems = sum(t * self.ctx.head_dim * 2 * self.ctx.num_kv_heads
                         for t in self._seen.values())
         return {"bpe_k": tot_bits / tot_elems if tot_elems else None,
-                "bpe_v": None, "fp16_eq_tokens_per_head": self.n}
+                "bpe_v": None, "fp16_eq_tokens_per_head": self.n,
+                "accounting_status": "seg_legacy_ledger"}

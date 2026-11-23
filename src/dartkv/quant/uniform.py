@@ -11,7 +11,31 @@ chunk of g along `dim` shares (s, z).
 """
 from __future__ import annotations
 
+import os
+
 import torch
+
+# Side-value (scale/zero) dtype. Official stacks differ: KVarN fp16,
+# PM-KVQ bf16 (tensor dtype), OSCAR eval fp32. Default fp32 keeps
+# historical results bit-identical; A-phase runs set --param-dtype.
+_PARAM_DTYPE = os.environ.get("DARTKV_PARAM_DTYPE", "fp32")
+_PARAM_TORCH = {"fp32": torch.float32, "fp16": torch.float16,
+                "bf16": torch.bfloat16}
+
+
+def set_param_dtype(name: str) -> None:
+    global _PARAM_DTYPE
+    assert name in _PARAM_TORCH, name
+    _PARAM_DTYPE = name
+
+
+def get_param_dtype() -> str:
+    return _PARAM_DTYPE
+
+
+def _cast_param(t: torch.Tensor) -> torch.Tensor:
+    dt = _PARAM_TORCH[_PARAM_DTYPE]
+    return t if t.dtype == dt else t.to(dt)
 
 
 def _group_view(x: torch.Tensor, dim: int, group_size: int | None):
@@ -80,7 +104,15 @@ def quantize_asym(
         q = q.reshape(x_t.shape).transpose(dim, -1)
         scale = scale.reshape(*x_t.shape[:-1], 1).transpose(dim, -1)
         zero = zero.reshape(*x_t.shape[:-1], 1).transpose(dim, -1)
-    return q, scale, zero
+    # Official PM-KVQ upcasts the tensor to float32 for 16-bit
+    # (`if self.n_bits == 16: tensor = tensor.to(torch.float)`), so its
+    # scale/zero stay fp32. Casting them to bf16 makes the absolute error
+    # ~0.4% of the group range *regardless of bit width*, which turns a
+    # "near-lossless" 16-bit cache into an 8-bit-like one. Keep 16-bit
+    # params fp32; lower bit widths keep the official tensor dtype.
+    if bits == 16:
+        return q, scale, zero
+    return q, _cast_param(scale), _cast_param(zero)
 
 
 def dequantize_asym(

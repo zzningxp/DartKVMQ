@@ -51,8 +51,16 @@ class KiviMethod(GroupedOnlineMethod):
         return kd.to(st.k_params["out_dtype"]), vd.to(st.v_params["out_dtype"])
 
     def bits_report(self):
+        from ..quant.accounting import fields, meta_bpw
         G = self.G
-        bpe_k = self.bits_k + 2 * 16 / G        # fp16 scale+zero per group
+        # our storage keeps scale/zero in fp32 (official KIVI assumes fp16;
+        # legacy bpe below stays paper-comparable, metadata_bpw is actual)
+        meta = meta_bpw(2, "fp32", G)
+        bpe_k = self.bits_k + 2 * 16 / G
         bpe_v = self.bits_v + 2 * 16 / G
         return {"bpe_k": bpe_k, "bpe_v": bpe_v,
-                "fp16_eq_tokens_per_head": None}
+                "fp16_eq_tokens_per_head": None,
+                **fields((self.bits_k + self.bits_v) / 2, meta,
+                         getattr(self, "S", 0) + G // 2),
+                # official KIVI has no sink; our harness adds sink 128
+                "official_config": getattr(self, "S", 0) == 0}

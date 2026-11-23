@@ -23,6 +23,10 @@ from .methods.kvarn import KvarnMethod
 from .methods.pmkvq import PmKvqMethod
 from .methods.pmkvq_seg import PmKvqSegMethod
 from .methods.pmkvq_read import ReadAwareSegMethod
+from .methods.pmkvq_official import PmKvqOfficialMethod
+from .methods.tq_kivi import TqKiviMethod
+from .methods.oscar import OscarMethod
+from .methods.oscar_recent import OscarRecentMethod
 from .methods.rdkv import RdkvMethod
 from .methods.skvq import SkvqMethod
 from .tasks.line_retrieval import LineRetrievalTask
@@ -31,6 +35,10 @@ from .tasks.line_retrieval import LineRetrievalTask
 # key 'llama-3' (not 'llama-3.1') so local snapshot dirs like
 # Meta-Llama-3___1-8B match too.
 GEN_PRESETS: dict[str, dict] = {
+    # r1 first: "deepseek-r1-distill-qwen-7b" must not fall through to
+    # greedy default (the 2026-11-16 sampled run silently ran greedy
+    # because no key matched — found via gen_kwargs in results)
+    "deepseek-r1": dict(do_sample=True, temperature=0.6, top_p=0.95),
     "qwen3": dict(do_sample=True, temperature=0.7, top_p=0.8, top_k=20),
     "llama-3": dict(do_sample=True, temperature=0.6, top_p=0.9),
     "phi-4": dict(do_sample=False),
@@ -59,7 +67,20 @@ def make_method(spec: str, bits: int = 2, group: int = 128, sink: int = 128,
                 skvq_fp8: bool = False, reorder_file: str | None = None,
                 requant_mode: str = "cascade", init_bits: int = 16,
                 min_bits: int = 2, shrink: str = "layer",
+                kv_split: bool = False, min_bits_k: int = 4,
+                min_bits_v: int = 2, v_codec: str = "rtn",
+                v_oneshot: bool = False,
                 shrink_frac: float = 0.25, k_axis: str = "token",
+                oscar_rot: str = "configs/oscar/oscar_rot.pt",
+                oscar_clip: float = 0.999, oscar_codec: str = "int2",
+                oscar_k_clip: float = 0.96, oscar_v_clip: float = 0.92,
+                oscar_k_bits: int | None = None,
+                oscar_v_bits: int | None = None,
+                oscar_k_rot: str = "", oscar_v_rot: str = "",
+                oscar_sink: int = 64, oscar_recent: int = 256,
+                tq_k_rot: str = "d", tq_levels: str = "lm",
+                kv_budget_mb: float = 8.0, pmkvq_sink: int = 1,
+                pmkvq_window: int = 128,
                 seg_g: int = 128, read_half_life: float = 0.0,
                 read_damage: bool = False, read_invert: bool = False,
                 uniform_depth: bool = False,
@@ -87,6 +108,30 @@ def make_method(spec: str, bits: int = 2, group: int = 128, sink: int = 128,
     if spec == "kivi":
         return KiviMethod(bits_k=bk, bits_v=bv, group_size=group,
                           sink_tokens=sink)
+    if spec == "oscar_recent":
+        # official-layout approximation (sink64/recent256, G=128, INT2,
+        # token-wise clip 0.96/0.92, official RotationZoo files)
+        return OscarRecentMethod(bits=int(bits), n_sink=oscar_sink,
+                                 n_recent=oscar_recent, group=group,
+                                 k_clip=oscar_k_clip, v_clip=oscar_v_clip,
+                                 k_bits=oscar_k_bits, v_bits=oscar_v_bits,
+                                 k_rot_path=oscar_k_rot,
+                                 v_rot_path=oscar_v_rot)
+    if spec == "oscar":
+        # faithful OSCAR reimpl (arXiv 2605.17757): data-driven rotations
+        # from calibrate_oscar.py + per-token INT2 + percentile clip.
+        # rot_file / clip via method_kw passthrough.
+        return OscarMethod(bits=int(bits), group_size=group,
+                           sink_tokens=sink, rot_file=oscar_rot,
+                           clip_pct=oscar_clip, codec=oscar_codec)
+    if spec == "tqkivi":
+        # KIVI layout, TurboQuant codec (rotation+Lloyd-Max instead of
+        # RTN) — quantizer-layer A/B (user request 2026-11-16). k_rot:
+        # 'd' per-token K + head_dim rotation (default, QuaRot direction),
+        # 'none' per-channel K + LM w/o rotation, 'token' = collapsed
+        # negative control (mixes tokens, factcover 0.0)
+        return TqKiviMethod(bits_k=bk, bits_v=bv, group_size=group,
+                            sink_tokens=sink, k_rot=tq_k_rot, tq_levels=tq_levels)
     if spec == "kvarn":
         return KvarnMethod(bits_k=bk, bits_v=bv, group_size=group,
                            sink_tokens=sink, varn_iters=varn_iters,
@@ -101,6 +146,14 @@ def make_method(spec: str, bits: int = 2, group: int = 128, sink: int = 128,
                           fp8_scales=skvq_fp8, reorder_file=reorder_file)
     if spec == "rdkv":
         return RdkvMethod(budget_tokens=budget)
+    if spec == "pmkvq_official":
+        # official runtime semantics: progressive fake-quant dense cache,
+        # per-layer MB budget, window/sink policy (Phase A)
+        return PmKvqOfficialMethod(budget_mb=kv_budget_mb,
+                                   n_sink=pmkvq_sink,
+                                   n_window=pmkvq_window,
+                                   init_bits=init_bits,
+                                   min_bits=min_bits, group=group)
     if spec == "pmkvq":
         # budget shares the RDKV n axis (fp16-equivalent tokens per
         # (layer,head)); requant_mode: cascade (official) | direct (E1);
@@ -129,7 +182,10 @@ def make_method(spec: str, bits: int = 2, group: int = 128, sink: int = 128,
         return PmKvqSegMethod(budget_tokens=budget, init_bits=init_bits,
                               min_bits=min_bits, shrink=shrink,
                               shrink_frac=shrink_frac, k_axis=k_axis,
-                              n_window=window, beta=beta, evict=evict)
+                              n_window=window, beta=beta, evict=evict,
+                              kv_split=kv_split, min_bits_k=min_bits_k,
+                              min_bits_v=min_bits_v, v_codec=v_codec,
+                              v_oneshot=v_oneshot)
     raise ValueError(spec)
 
 
@@ -205,12 +261,19 @@ def _gpu_temp() -> float:
 def run_task(model, tokenizer, task, method_spec: str, n: int,
              max_new: int, gen_over: dict | None = None, seed: int = 0,
              method_kw: dict | None = None, log_every: int = 10,
-             prompter=None, skip_layers: int = 0):
+             prompter=None, skip_layers: int = 0,
+             prefill_raw: bool = True, phase: str = "B",
+             official_config: bool = False, param_dtype: str = "fp32",
+             repeats: int = 1):
     device = model.device
     gen_kw = gen_kwargs_for(model.config._name_or_path, gen_over)
     method_kw = method_kw or {}
     prompter = prompter or build_prompt
     samples = task.samples(n)
+    if repeats and repeats > 1:
+        # official AIME protocol: `repeats` responses per problem with
+        # seed = seed + rep (paper: 16 responses)
+        samples = [{**s, "_rep": r} for r in range(repeats) for s in samples]
     records = []
     n_oom = 0
     t0 = time.time()
@@ -237,10 +300,12 @@ def run_task(model, tokenizer, task, method_spec: str, n: int,
         elif duty_work and time.time() - last_duty >= duty_work:
             time.sleep(duty_rest)   # blind duty cycle (fallback mode)
             last_duty = time.time()
-        torch.manual_seed(seed + i)
+        rep = s.get("_rep", 0)
+        torch.manual_seed(seed + rep)
         method = make_method(method_spec, **method_kw)
         cache = CompressedCache(method, model_config=model.config,
-                                skip_layers=skip_layers)
+                                skip_layers=skip_layers,
+                                prefill_raw=prefill_raw)
         text = prompter(tokenizer, s["prompt"])
         enc = tokenizer(text, return_tensors="pt",
                         add_special_tokens=getattr(
@@ -268,7 +333,11 @@ def run_task(model, tokenizer, task, method_spec: str, n: int,
             continue
         gen = tokenizer.decode(out[0][n_in:], skip_special_tokens=True)
         sc = task.score(s, gen)
-        records.append({"i": i, "meta": s["meta"], "answer": s["answer"],
+        prefill_attention = ("raw" if (cache.prefill_raw
+                                       and not cache.chunked_prefill)
+                             else "dequant")
+        records.append({"i": i, "rep": s.get("_rep", 0),
+                        "meta": s["meta"], "answer": s["answer"],
                         "pred": sc["pred"], "correct": sc["correct"],
                         "n_prompt_tokens": n_in,
                         "n_gen_tokens": int(out.shape[1] - n_in),
@@ -276,7 +345,9 @@ def run_task(model, tokenizer, task, method_spec: str, n: int,
                         # full text: enables offline re-judging with the
                         # paper's scorer without re-running (2026-11-16;
                         # the old 80-char cap made saved runs unjudgeable)
-                        "gen_text": gen, **sc})
+                        "gen_text": gen,
+                        "prefill_attention": prefill_attention,
+                        "chunked_prefill": bool(cache.chunked_prefill), **sc})
         if (i + 1) % log_every == 0:
             acc = sum(r["correct"] for r in records) / len(records)
             print(f"  [{i + 1}/{n}] acc={acc:.3f} "
@@ -285,6 +356,13 @@ def run_task(model, tokenizer, task, method_spec: str, n: int,
     summary = {"task": task.name, "method": method_spec,
                "method_kw": method_kw, "n": n, "max_new": max_new,
                "skip_layers": skip_layers,
+               "phase": phase, "official_config": official_config,
+               "evaluation_framework": "hf_sdpa",
+               "param_dtype": param_dtype,
+               "prefill_attention": (records[-1].get("prefill_attention")
+                                     if records else None),
+               "chunked_prefill": any(r.get("chunked_prefill")
+                                      for r in records),
                "gen_kwargs": {k: v for k, v in gen_kw.items()},
                "acc": acc, "n_oom": n_oom, "n_scored": len(records),
                "wall_s": time.time() - t0}
@@ -294,6 +372,27 @@ def run_task(model, tokenizer, task, method_spec: str, n: int,
     # last sample's method instance holds the actual run stats (e.g. RDKV
     # retention/bpe are only known after compression)
     bits = method.bits_report()
+    # per-run aggregate bpe from per-sample middle hists (the method is
+    # rebuilt per sample, so bits_report() alone reflects ONLY the last
+    # sample — a short last sample masks real degradation; found while
+    # auditing the ud arms 2026-11-17)
+    tot_b = tot_t = 0
+    for r in records:
+        h = (r.get("method_stats") or {}).get("middle_tokens_by_bits") or {}
+        for b, n in h.items():
+            tot_b += int(b) * n
+            tot_t += n
+    if tot_t:
+        bits = dict(bits, bpe_k_avg_middle=tot_b / tot_t)
+    # effective BPE at the run's actual mean context length (audit 2026-11-20)
+    from .quant.accounting import effective_bpe
+    if records:
+        mean_t = sum(r["n_prompt_tokens"] + r["n_gen_tokens"]
+                     for r in records) / len(records)
+        bits = dict(bits, mean_total_tokens=mean_t,
+                    effective_bpe=effective_bpe(
+                        bits.get("payload_bpw"), bits.get("metadata_bpw"),
+                        bits.get("protection_tokens"), mean_t))
     return {"summary": summary, "bits_report": bits, "records": records}
 
 
