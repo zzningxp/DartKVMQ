@@ -24,7 +24,10 @@ class FullMethod(CompressionMethod):
         return self.ks[layer_idx], self.vs[layer_idx]
 
     def bits_report(self):
-        return {"bpe_k": 16.0, "bpe_v": 16.0, "fp16_eq_tokens_per_head": None}
+        from ..quant.accounting import fields
+        return {"bpe_k": 16.0, "bpe_v": 16.0,
+                "fp16_eq_tokens_per_head": None,
+                **fields(16.0, 0.0, 0)}
 
 
 import torch  # noqa: E402  (kept late to keep the docstring first)

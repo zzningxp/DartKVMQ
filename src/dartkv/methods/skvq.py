@@ -21,7 +21,7 @@ Codec math lives in quant/skvq.py (official KV_process.quant_pytorch
 replicated in the input dtype: clip, fp8 e4m3 scales, 1.5-bit V).
 
 Not ported from the official engine: KIVI_mode (native bench method
-`kivi` covers it) and pre_rope (our harness caches post-RoPE keys ==
+`kivi` covers it) and pre_rope (our 评测框架 caches post-RoPE keys ==
 the official pre_rope=False setting).
 """
 from __future__ import annotations
@@ -156,7 +156,11 @@ class SkvqMethod(GroupedOnlineMethod):
         # scale+zero per channel group; fp16 pairs, or fp8 e4m3 with
         # -fp8 (official longbench configs store scales in fp8)
         scale_bits = 8 if self.fp8_scales else 16
+        from ..quant.accounting import fields
         meta = 2 * scale_bits / self.G
         return {"bpe_k": self.bits_k + meta, "bpe_v": self.bits_v + meta,
                 # persistent FP16 regions: S sink tokens + W window tokens
-                "fp16_eq_tokens_per_head": float(self.S + self.window)}
+                "fp16_eq_tokens_per_head": float(self.S + self.window),
+                **fields((self.bits_k + self.bits_v) / 2, meta,
+                         self.S + self.window,
+                         "fp8" if self.fp8_scales else "fp16")}

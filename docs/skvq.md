@@ -30,14 +30,14 @@ python scripts/run_bench.py --model Qwen/Qwen3-4B --method skvq \
     --reorder-file configs/skvq_calib/qwen3-4b_wikitext2_rod_g128_postrod.pt
 ```
 
-Use the `_postrod.pt` files on this harness (stats of the actually-cached post-RoPE tensors); the plain files replicate the official pre-RoPE calibration exactly and pair with their pre_rope=True engine.
+Use the `_postrod.pt` files on this 评测框架 (stats of the actually-cached post-RoPE tensors); the plain files replicate the official pre-RoPE calibration exactly and pair with their pre_rope=True engine.
 
 - `--group` doubles as the channel group size g; `--window` = W (0 disables the sliding window, official w0 ablation); `--reorder-file` absent = contiguous groups (official no-reorder ablation).
 - `--bits-v 1.5` supported (3 levels); `--skvq-fp8` for e4m3 scale/zp storage.
 - Calibration: `scripts/calibrate_skvq.py` (official recipe: wikitext-2, seed 42, per-channel min/max hooks → KMeans n_init=10; writes official-format `.pt` to `configs/skvq_calib/`).
 
 ### What is intentionally NOT ported
-- `pre_rope` — their engine can cache pre-RoPE keys and apply RoPE per step (paper's main config). Our harness caches post-RoPE keys: we run the official `pre_rope=False` setting (their ablation shows pre-RoPE helps K mildly).
+- `pre_rope` — their engine can cache pre-RoPE keys and apply RoPE per step (paper's main config). Our 评测框架 caches post-RoPE keys: we run the official `pre_rope=False` setting (their ablation shows pre-RoPE helps K mildly).
 - `KIVI_mode` — their engine's KIVI reproduction; our bench has native `kivi`.
 - CUDA packed kernels — accuracy phase uses fake quant by design (same policy as kivi/kvarn rows in `docs/benchmark.md`); official README confirms paper numbers are fake-quant too.
 - SmoothQuant path (commented out upstream, not in the paper mainline) and the experimental `turboquant_backend` hook (TQ is a separate integration workitem).
@@ -49,5 +49,5 @@ Use the `_postrod.pt` files on this harness (stats of the actually-cached post-R
    - 16/16 = 93.3 ≈ full → integration exact.
    - V@2 nearly free (83.3), **beats KIVI's V@2 (76.7)** — the reorder+clip V mechanism works.
    - SKVQ 2/2 > KIVI 2/2 (paper direction ✓): 63.3 (g32) / 23.3 (g128) vs 13.3.
-   - **Calibration must match the cached tensor**: the official k_proj hook is PRE-RoPE (their engine caches pre-RoPE keys); on our post-RoPE harness use `--hook cache` reorder files (`*_postrod.pt`), which rescues K@2 from 0.0 → 23.3 (g128) / 83.3 K2/V16 (g32).
+   - **Calibration must match the cached tensor**: the official k_proj hook is PRE-RoPE (their engine caches pre-RoPE keys); on our post-RoPE 评测框架 use `--hook cache` reorder files (`*_postrod.pt`), which rescues K@2 from 0.0 → 23.3 (g128) / 83.3 K2/V16 (g32).
    - Qwen3's QK-norm channel outliers demand fine channel groups: paper's g128 leaves K@2 weak post-RoPE; g32 (3.0 bpe) works.

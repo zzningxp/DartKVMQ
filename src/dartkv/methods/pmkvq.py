@@ -207,4 +207,5 @@ class PmKvqMethod(CompressionMethod):
             tot_elems += t * self.ctx.head_dim * 2 * self.ctx.num_kv_heads
         bpe = tot_bits / tot_elems if tot_elems else None
         return {"bpe_k": bpe, "bpe_v": None,
-                "fp16_eq_tokens_per_head": self.n}
+                "fp16_eq_tokens_per_head": self.n,
+                "accounting_status": "pmkvq_legacy_ledger"}

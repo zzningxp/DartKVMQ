@@ -30,7 +30,8 @@ src/dartkv/
   cache/     CompressedCache —— HF transformers Cache 路由到方法
   tasks/     benchmark 任务（line_retrieval、longbench、ifeval + ifeval_checker、math500、gsm8k）
   bench.py   统一 runner：model × method × task → results/*.json
-scripts/     入口（run_bench.py、smoke_cache.py、calibrate_skvq.py、compare_official.py）
+scripts/     入口（run_bench.py、smoke_cache.py、calibrate_skvq.py、compare_official.py 等，均为无前缀主流程脚本）
+scratch/     临时脚本（_ 前缀的探针/队列驱动/草稿，2026-11-11 自 scripts/ 移出；ROOT 解析与 scripts/ 相同，可从仓库根直接运行）
 configs/     实验配置 + skvq_calib/ 重排文件（*.pt 被 gitignore，需要就 git add -f）
 tests/       单元测试（CPU、无模型下载；test_skvq.py 依赖 external/SKVQ 快照，缺失则跳过）
 results/     实验输出
@@ -73,48 +74,54 @@ $PY scripts/run_bench.py --model Qwen/Qwen3-4B --method kvarn --lines 100 200 --
 
 ### P1 — KVarN 复现（最先做：有官方源码可对齐，且无预算耦合）
 - 实现：Hadamard(通道) + VarN(双轴) + 2bit RTN；sink=128/组=128/尾=128 三区布局；decode 在线量化
-- **对齐实验 1a**（严格）: Llama-3.1-8B-Instruct Line-Retrieval 100–600 行 vs 论文 Tab.4（KVarN 99/98/98/95/91/89; KIVI 98/97/90/84/80/83; FP16 100/99/99/96/93/92）
-- **对齐实验 1b**: Llama-3.1-8B IFEval strict/loose vs Tab.3（71.0/76.5, FP16 71.1/76.8）
-- **对齐实验 1c**（若加 Qwen3-4B）: MATH500/HumanEval/AIME24 vs Tab.1/2（thinking mode 参数）
+- **KVarN 论文对齐 · Line-Retrieval**（严格）: Llama-3.1-8B-Instruct Line-Retrieval 100–600 行 vs 论文 Tab.4（KVarN 99/98/98/95/91/89; KIVI 98/97/90/84/80/83; FP16 100/99/99/96/93/92）
+- **KVarN 论文对齐 · IFEval**: Llama-3.1-8B IFEval strict/loose vs Tab.3（71.0/76.5, FP16 71.1/76.8）
+- **KVarN 论文对齐 · MATH500 等**（若加 Qwen3-4B）: MATH500/HumanEval/AIME24 vs Tab.1/2（thinking mode 参数）
 - 产出：伪解码(pseudo-decode)累积误差曲线复现（论文 Fig.5 的 Llama 版）
 
 ### P2 — RDKV 复现
 - 实现：prefill probe(w_t, w_c) + MCKP 反注水 {0,2,4,8,16} + ε表校准 + 压缩 cache（dequant 路径；TriZone 打包/ Triton 后置 P5）
-- **对齐实验 2a**: Llama-3.1-8B LongBench 16 任务 @64L/128L/512L/1024L vs 论文 Tab.1（1024L avg 49.47, FullKV 49.82; 64L 领先 baseline 2.7）
-- **对齐实验 2b**: RULER 11 任务 @2048L 4k–128k vs Tab.9（4k 98.59; 64k 83.20）
+- **RDKV 论文对齐 · LongBench**: Llama-3.1-8B LongBench 16 任务 @64L/128L/512L/1024L vs 论文 Tab.1（1024L avg 49.47, FullKV 49.82; 64L 领先 baseline 2.7）
+- **RDKV 论文对齐 · RULER**: RULER 11 任务 @2048L 4k–128k vs Tab.9（4k 98.59; 64k 83.20）
 - 基线（统一实现）：SnapKV/AdaKV 可用 kvpress 或自实现（同等 probe S_w=32,w=5）
 - 注意：RDKV 是长 prompt 短生成 regime；与 P1 的 decode regime 在统一套件中分别报告
 
 ### P3 — RAQ-MLA → RAQ-MHA 适配
 - 实现：offline fit（alternating minimization + CG + requantized line search）；K: per-channel INT4 + score-aware A_K（query 侧补偿）；V: per-token INT2 + value-aware A_V（输出侧 d×d 补偿）
-- **对齐实验 3a**（MHA 等价）: Llama-3.1-8B 上 KIVI/QuaRot(Hadamard)/RAQ-MHA 同 BPE 对比，趋势对齐 RAQ 论文 Tab.1/3 排序（RAQ > OSCAR/Hadamard > 裸量化）；量化器细节(94% clip, 页调度, BPE 记账)与论文口径一致
-- **对齐实验 3b**（方法学核心）: role metric vs M=I vs Hadamard 的 attention-output 误差对比（论文 Fig.5/7：role metric 23.3%→21.1%）
+- **RAQ 论文对齐 · 方法对比**（MHA 等价）: Llama-3.1-8B 上 KIVI/QuaRot(Hadamard)/RAQ-MHA 同 BPE 对比，趋势对齐 RAQ 论文 Tab.1/3 排序（RAQ > OSCAR/Hadamard > 裸量化）；量化器细节(94% clip, 页调度, BPE 记账)与论文口径一致
+- **RAQ 论文对齐 · 角色度量**（方法学核心）: role metric vs M=I vs Hadamard 的 attention-output 误差对比（论文 Fig.5/7：role metric 23.3%→21.1%）
 - **二期（MLA 原生）**: DeepSeek-Coder-V2-Lite / Moonlight-16B on cuda1，跑论文 Tab.1 子集验证 fit 算法本身
 - 风险最高：fit 成本、per-token M_t 的近似（token 子采样 256/layer）、κ_max/λ 网格超参
 
 ### P4 — 统一对比 + 我们的方法
 - 全方法 × core benchmark 矩阵（同 BPE 口径归一：每方法报 2.3/3.25/预算曲线）
 - 迭代方向（候选）：RDKV 的 decode 阶段再预算化（论文自己指出的 future work）；KVarN 校准免费 + RAQ 角色感知的结合；token-scale 误差与 role-aware 度量的统一
+- 真问题坐标（k2v2 口径缺口带来的机会）：2.3 bpe 在长检索上的真实前沿是 84（L100）/75（L200），到 93+ 需 4 bpe——标称 2/2 的 98+ 在我们与独立第三方实现下均不可复现（官方公开代码 2 比特配置直接抛错、社区验证请求无回复），即 2 比特长上下文本是开放问题；K 侧可动杠杆：SKVQ 通道重排在 Llama 未试（Qwen3 上 2/2 从 13 拉到 63）、同预算非均匀比特分配（多数通道 2 比特加离群通道 3–4 比特，平均仍约 2.3）、量化前缩尾已到顶（84），再往上须动档位摆法（非均匀档/对数档）而非范围变换
 - 淘汰决策点：若某方法在我们的 MHA 统一套件上无法体现论文优势（复现失败/口径不合），记录原因并降级为基线
+- 下一步实验队列（2026-11-14 复现收官后刷新；细节与判决全部见 experiments.md，下表只留未完成项）：
+    1. **方向保护方法 MVP（新方法主线）**：K 按查询统计投影分解——前 32 主方向系数 fp16 + 正交 96 维 2-bit（≈5.5 bit/维，无需真值 K，通用基底即可）。oracle 已钉死收益上限（+14/+8.1/+7.8）；MVP 要回答的增量问题：真实存储路径的等价性、m 与冷门维比特的成本-无损边界（冷门 1-bit 能否压到 ~3.6 bit/维）、与 KIVI/KVarN/SKVQ 同 bpe 对比
+    2. **失效考卷第二轮**：逐出 × 中段藏针（lost-in-the-middle，测「重要但注意力低」）、链式/对抗行的逐出格、多键降难度重标定（裸模型仅 0.44）；第二轮量化考题：数字回填 @V1.5、链式 @K2/V1.5
+    3. RULER 对齐（RDKV 论文行；链式/词频考点已被考卷部分覆盖）
+    4. SKVQ 数字级裁决：换 llama2-7b-chat + pre-RoPE + 逐组校准 clip 复刻论文栈对 Table 1（现 Llama-3.1 近似口径 −30% vs 论文 <5%）
+    5. 小项：KVarN Fig.5 pseudo-decode 曲线；KIVI/SKVQ 上跑失效考卷（交叉验证「K 敏感是任务属性」）
 
 ### P5 — 性能测量（可选后置）
 - TriZone 风格打包 + Triton dequant-fused attention；或接 KVarN 的 vLLM 路径做速度对比
 - 显存：实际打包存储 vs BPE 理论值
 
-## 当前状态
+## 当前状态（里程碑式；过程细节见 experiments.md 与 git 历史）
 
-- 2026-11-10 (ModelScope 通道 + 双BOS修复 + MATH500 接入): ① ModelScope 下载通道打通（免 token、网络通、modelscope 包在位；`addict` 已补装）——数据侧 `AI-ModelScope/MATH-500`（=HuggingFaceH4/MATH-500）已落地 `data/math500/test.jsonl`（500 条，schema 验证过）；模型侧验证 `LLM-Research/Meta-Llama-3.1-8B-Instruct` 免 token 可下（用户选择暂不下载）。② **修复 chat 模板双 BOS bug**：模板自带 `{{- bos_token }}` + tokenizer 默认 `add_special_tokens=True` → Llama prompt 双 BOS（跑题复读 system prefill 的元凶）；Qwen 不加自动 BPE 特殊 token，历史 Qwen3 结果不受影响。修复=prompter 协议带 `add_special_tokens` 属性（bench.py + run_bench.py）。③ 官方 Llama-3.1 chat 模板资产化（`src/dartkv/chat_templates/llama-3.1.jinja`，来自 ModelScope 上游 tokenizer_config）+ `ensure_chat_template()`（本地快照无模板时注入；base 版快照本来就没有）+ GEN_PRESETS key `llama-3.1`→`llama-3`（匹配 `Meta-Llama-3___1-8B` 这类本地目录名）。④ 本地 Llama base 版判别：蜜罐指令测试（2+2 复读）+ raw 续写测试 → base，不可用于 1a/1b/2a。⑤ MATH500 任务接入（`tasks/math500.py`：\boxed 平衡括号提取 + 轻量 LaTeX 归一化，CPU 用例 6/6）+ runner `--thinking` 旗标（Qwen3 thinking mode，1c 口径），pilot n=4 full-KV 4/4（45s/样本）；**n=100×{full,kivi,kvarn_h,kvarn} 矩阵在跑**（论文 Tab.1 目标 82.6/77.8/78.9/79.2）。⑥ GSM8K 任务接入（`tasks/gsm8k.py`，数据从本地 HF 缓存落地 data/gsm8k/，评分校验通过；GPU 排队中）。LongBench p2 pilot 结果补录 experiments.md（rdkv@1024/256 在 trec/hotpotqa 零损失；rdkv256 hotpotqa 待补跑）。
-- 2026-11-10 (SKVQ 并入): 官方代码快照移入 `external/SKVQ/`（与 KVarN 同等待遇：不跟踪、保持 pristine；合作者树里的原版可从 git 历史 `HEAD:SKVQ/` 找回）。codec+精确滑窗布局 port 完成（`src/dartkv/quant/skvq.py` + `methods/skvq.py` + `scripts/calibrate_skvq.py`），与官方**逐位等价**（tests/test_skvq.py 9/9，无快照环境自动跳过）。Qwen3-4B 趋势对齐：SKVQ 2/2 (63.3@g32) > KIVI 2/2 (13.3)；关键发现：校准统计必须与实际缓存张量匹配（post-RoPE harness 用 `--hook cache` 的 `_postrod.pt`；官方 pre-RoPE 校准配他们的 pre_rope=True 引擎）。详见 docs/skvq.md、docs/experiments.md。
+- **2026-11-14 · 三篇论文复现主线全部闭环**：KVarN 对齐行 + k2v2 口径缺口（定位 V@2 加 K≥4 有效比特，issue #28 待作者）；SKVQ 对齐行 + 比特边界（「2 比特」实为 3.0 bpe/g32，头条配置 g128 在 LongBench −30% 未复现论文 <5%）；RDKV 预算曲线 n512/n128/n64 定案（−0.66/−1.91/−3.91，逐出与 K 量化损伤互补）。
+- **2026-11-13~14 · 额外实验链完整落地，统一机理成型**：敏感度谱（V@2 全域免费、K@2 画像=任务属性）→ q 谱（各向异性真实但与任务敏感度正交）→ 误差拆半注入（**杀伤全在 q 活跃子空间，冷门 96 维误差五个任务家族全免费；护前 32 维 ≈5.5 bit/维 挽回 +14/+8/+8；通用基底即可**）→ 失效考卷（K 压缩列 4/4 命中，边距敏感假设成立）。一句话机理：**2-bit K 误差大（比特层）→ 落在查询常用方向的那 25% 能量造成几乎全部损伤（几何层）→ 只在薄边距挑选任务上兑现（任务层）；逐出走另一条路（信息摊薄），与之互补**。
+- **2026-11-13 · 硬件与基础设施**：双卡 5090 在重载下反复掉卡，定位为散热+功率（已双卡清灰、锁定 400W 地板上限）；bench.py 内建温度反馈节流（DARTKV_TMAX/TRESUME 环境变量，80°C 停 72°C 续）+ 双卡哨兵 + 温度记录器，此后双卡满载长跑稳定。
+- **2026-11-11~12 · 跨方法判决**：2.25 bpe 路线两模型家族不成立；V@2→V@1.5→V@1 = 免费→重伤→全灭；L>1000 损伤随长度放大、SKVQ 斜率最陡；MATH500/IFEval/GSM8K 对齐关闭。
+- **2026-11-09~10 · 启动与地基**：三篇论文精读、量化原语 + CompressedCache、KVarN/SKVQ/RDKV 接入（codec 与官方逐位/逐元素等价证明）、KVarN Llama 对齐行、k2v2 口径立案。
 
-- 2026-11-10 (P2 开工): RdkvMethod 实现完成（src/dartkv/methods/rdkv.py）：SDPA 包装器抓 post-RoPE 窗口 Q 的 probe（w_t SnapKV 式池化、w_c ThinK 分数）、on-the-fly ε 表（可选缓存表）、MCKP 两阶段分配（V 层级 token 集 + K per-(l,h) 通道位宽——dense 路径无法表达 per-head 驻留 token 集，按 SnapKV 先例跨 head 聚合，K 通道置零精确等价）、被驱逐 token 物理删除、Zone C FP16 追加。预算口径按论文 B_head=32nd。单测 6 个（probe 形状/预算约束/大预算无损/decode 追加/补丁卸载/tiny 端到端）。LongBench 任务接入（对齐 2a 前置）：官方 metrics+prompts+maxgen 逐字 vendor，数据 data/longbench/（THUDM data.zip，datasets-lib 脚本式加载已废弃→直接 jsonl），trec/hotpotqa 冒烟通过。待跑：Qwen3-4B LongBench pilot（模型不 gated）→ Llama-3.1 对齐（等 token）。
-- 2026-11-10: 对齐实验 1a(Qwen3-4B 版) 完成——绝对数字与论文不可比（stack 级偏移，我们 full-KV 基线本身低于论文），改用**趋势对齐 + codec 等价证明**（scripts/compare_official.py 逐元素比对官方纯 PyTorch 参考实现，rel-diff 3-6e-4）。n=100×6 长度矩阵（full/kivi/kvarn_h/kvarn）：排序 KVarN≥Hadamard≥KIVI **6/6 成立**，1a 关闭。IFEval 任务接入完成：数据(google/IFEval 541) + 官方 checker 原样 vendor（src/dartkv/tasks/ifeval_checker/，仅 import 行改相对引用，diff 可证）+ strict/loose 双口径评分；管道试点（full/kivi/kvarn 各 75.0/80.0 @n=20，短 prompt 下压缩≈FP16 与论文一致）。待 Llama token 到位跑 1b 对齐。
-- 2026-11-09: P0 完成。量化/分配原语 + VarN(对齐官方源码) + 三区布局 + KIVI/KVarN/Full 方法 + CompressedCache（HF transformers 5.20.1 实测可用，手动循环与 generate() 都通）。单测 17/17。进入 P1：bench harness（Line-Retrieval 先行）+ 真实模型下载。
-  - 实现要点：KVarN 的 K 瓦片按官方参考取 [D,G]（通道为行）做 VarN，K per-channel 量化（scale/zero 折叠 per-channel sinkhorn scale，per-token scale 单独存），V per-token（对偶）；`quantize_asym(group_size=None)` 返回原形状（scale/zero 在 `dim` 上为 1）。
-- 2026-11-09: 项目启动。三篇论文精读完成（docs/papers/）。环境确认（dart312 + cuda1）。
+**当前焦点**：方向保护方法 MVP（见 P4 队列 1）。SKVQ E 块最后一格（multi_news 重试）在跑，跑完即无任何在途实验。
 
 ## 遗留问题（跨方法）
 
-1. ~~Llama-3.1-8B-Instruct 的 HF 下载需要 token/镜像？~~ 已探明（2026-11-10）：HF 镜像对 gated 仓库无效；**ModelScope 免 token 可下** `LLM-Research/Meta-Llama-3.1-8B-Instruct`（已验证 config 可拉）。本地 `/mnt/new1t/models/Meta-Llama-3___1-8B` 经行为验证是 **base 版**（复读 prompt、raw 续写），不能做指令评测。用户决定暂不下载 Instruct，先用 Qwen3-4B 推进（1c 本就是 Qwen3 实验）。
+1. ~~Llama-3.1-8B-Instruct 的 HF 下载需要 token/镜像？~~ 已探明（2026-11-10）：HF 镜像对 gated 仓库无效；**ModelScope 免 token 可下** `LLM-Research/Meta-Llama-3.1-8B-Instruct`（已验证 config 可拉）。本地 `/mnt/new1t/models/Meta-Llama-3___1-8B` 经行为验证是 **base 版**（复读 prompt、raw 续写），不能做指令评测。用户决定暂不下载 Instruct，先用 Qwen3-4B 推进（MATH500 对齐本就是 Qwen3 实验）。
 2. ~~transformers 5.x 的 Cache API 适配~~ 已解决：CompressedCache(DynamicCache) 重写 update(key,value,layer_idx,**kw)，pass 边界用 layer_idx 回绕检测；tiny 模型实测 generate() 可用。
 3. RDKV ε 表的校准数据：论文用 LongBench prefill 前缀；我们先用 wikitext，对齐实验时换 LongBench 前缀。
 4. LongBench 评测脚本的口径（max_len 截断、chat template）需与 RDKV 论文对齐——他们未完全公开细节，用 LongBench 官方默认。

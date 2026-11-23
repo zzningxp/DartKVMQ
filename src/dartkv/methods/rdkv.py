@@ -302,6 +302,7 @@ class RdkvMethod(CompressionMethod):
             return {"bpe_k": sum(x["bpe_k_payload"] for x in s) / len(s),
                     "bpe_v": sum(x["bpe_v_payload"] for x in s) / len(s),
                     "fp16_eq_tokens_per_head": float(self.n),
-                    "retention": sum(x["retention"] for x in s) / len(s)}
+                    "retention": sum(x["retention"] for x in s) / len(s),
+                    "accounting_status": "rdkv_payload_only"}
         return {"bpe_k": None, "bpe_v": None,
                 "fp16_eq_tokens_per_head": float(self.n), "retention": None}

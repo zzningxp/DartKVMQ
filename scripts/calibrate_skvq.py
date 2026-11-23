@@ -122,7 +122,7 @@ def collect_stats_proj(model, tokenizer, nsample, seqlen):
 @torch.no_grad()
 def collect_stats_cache(model, tokenizer, nsample, seqlen):
     """Per-layer per-channel min/max of the POST-norm/POST-RoPE tensors that
-    actually land in the cache (what a post-RoPE harness like ours stores).
+    actually land in the cache (what a post-RoPE 评测框架 like ours stores).
     Uses a plain DynamicCache per window and folds [H_kv, T, D] -> [T, H*D]
     (the flat axis SkvqMethod quantizes)."""
     from transformers.cache_utils import DynamicCache
@@ -170,7 +170,7 @@ def main():
                     help="proj = official k/v_proj outputs (PRE-RoPE; matches "
                          "their pre_rope=True engine). cache = the actual "
                          "cached post-norm/post-RoPE tensors (matches a "
-                         "post-RoPE harness like ours)")
+                         "post-RoPE 评测框架 like ours)")
     args = ap.parse_args()
 
     short = args.model.split("/")[-1].lower()

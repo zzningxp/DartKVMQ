@@ -21,3 +21,6 @@ __pycache__/
 *.json
 docs/
 scratch/
+logs/
+results/
+tests/
