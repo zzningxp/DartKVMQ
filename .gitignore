@@ -17,7 +17,7 @@ __pycache__/
 .DS_Store
 *.pt
 *.json
-docs/
+docs/internal/
 scratch/
 logs/
 results/
