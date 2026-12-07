@@ -18,7 +18,6 @@ tasks"; zh datasets selectable explicitly.
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 
 import torch
@@ -69,21 +68,16 @@ class LongBenchTask:
         self._rows = self._load(data_dir)
 
     def _load(self, data_dir):
-        """Local jsonl under data/longbench/data/ (auto-downloaded once
-        from THUDM/LongBench data.zip; the datasets-lib loader script is
-        unsupported in datasets>=3)."""
+        """Local jsonl under data/longbench/data/ (THUDM/LongBench data.zip,
+        unpacked there once; the datasets-lib loader script is unsupported
+        in datasets>=3). Nothing is downloaded."""
         root = pathlib.Path(data_dir) if data_dir else (
             _HERE.parents[2] / "data" / "longbench" / "data")
         p = root / f"{self.dataset}.jsonl"
-        if not p.exists():
-            os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-            import zipfile
-            from huggingface_hub import hf_hub_download
-            z = hf_hub_download("THUDM/LongBench", "data.zip",
-                                repo_type="dataset")
-            root.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(z) as zf:
-                zf.extractall(root.parent)
+        if not p.exists():  # # nothing is fetched from Hugging Face here: data and models come from ModelScope or were put on disk by hand
+            raise FileNotFoundError(
+                f"{p} not found: get THUDM/LongBench's data.zip from ModelScope "
+                f"and unpack it under {root.parent}")
         rows = [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
         return rows
 

@@ -13,7 +13,6 @@ per-type breakdowns can be recomputed offline.
 """
 from __future__ import annotations
 
-import os
 
 from .ifeval_checker import evaluation_lib
 
@@ -22,16 +21,17 @@ _DEFAULT_FILE = "ifeval_input_data.jsonl"
 
 
 def _data_path() -> str:
-    """Locate ifeval_input_data.jsonl: HF cache first (offline-safe), then
-    hub download via mirror."""
+    """ifeval_input_data.jsonl from the local cache only: nothing is
+    downloaded (data and models come from ModelScope or were put on disk
+    by hand)."""
     from huggingface_hub import hf_hub_download
     try:
         return hf_hub_download(repo_id=_DEFAULT_REPO, filename=_DEFAULT_FILE,
                                repo_type="dataset", local_files_only=True)
-    except Exception:
-        os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-        return hf_hub_download(repo_id=_DEFAULT_REPO, filename=_DEFAULT_FILE,
-                               repo_type="dataset")
+    except Exception as e:
+        raise FileNotFoundError(
+            "ifeval_input_data.jsonl (google/IFEval) is not on this machine: "
+            f"get it from ModelScope and put it under data/ifeval/ ({e})") from e
 
 
 class IFEvalTask:

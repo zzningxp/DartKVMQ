@@ -11,7 +11,7 @@ import os
 import pathlib
 import sys
 
-os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")   # never Hugging Face: local files only, or ModelScope by hand
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "1")
 # eager attention at long contexts needs the fp32 softmax tile + weights to
 # coexist; expandable segments avoids fragmentation OOM
@@ -39,12 +39,22 @@ class ChatPrompter:
 
     add_special_tokens = False  # template already emits bos_token
 
-    def __init__(self, enable_thinking: bool = False):
+    def __init__(self, enable_thinking: bool = False,
+                 close_think: bool = False):
         self.enable_thinking = enable_thinking
+        # a thinking model answering without thinking: the template opens a
+        # <think> block, close it at once so the answer starts here
+        self.close_think = close_think
 
     def __call__(self, tokenizer, user_text):
-        return build_prompt(tokenizer, user_text,
+        text = build_prompt(tokenizer, user_text,
                             enable_thinking=self.enable_thinking)
+        if self.close_think and not text.rstrip().endswith("</think>"):
+            text = text.rstrip()
+            if not text.endswith("<think>"):
+                text += "<think>"
+            text += "</think>\n\n"
+        return text
 
 
 def main():
@@ -54,6 +64,7 @@ def main():
                     choices=["full", "kivi", "kvarn", "kvarn_h", "skvq",
                              "rdkv", "pmkvq", "pmkvq_seg", "pmkvq_read", "pmkvq_input",
                              "tqkivi", "oscar", "oscar_recent",
+                             "oscar_refine",
                              "pmkvq_official"])
     ap.add_argument("--requant-mode", default="cascade",
                     choices=["cascade", "direct"],
@@ -98,6 +109,63 @@ def main():
                     help="oscar_recent: K middle bit width (default: --bits)")
     ap.add_argument("--oscar-v-bits", type=int, default=None,
                     help="oscar_recent: V middle bit width (default: --bits)")
+    ap.add_argument("--oscar-refine-bits", type=int, default=3,
+                    help="oscar_refine (StrataFlux-KV accuracy path): bit width of "
+                         "the refined copy; 0 turns refinement off")
+    ap.add_argument("--oscar-refine-topk", type=int, default=256,
+                    help="oscar_refine: tokens re-scored per layer and KV head "
+                         "at each decode step; 0 keeps only the token-level hot "
+                         "set (no per-layer log) for the keep ladder")
+    ap.add_argument("--oscar-refine-scope", default="kv", choices=["kv", "k"],
+                    help="oscar_refine: refine K and V or only K")
+    ap.add_argument("--oscar-refine-apply", action="store_true",
+                    help="oscar_refine: actually refine the top-k tokens (StrataFlux "
+                         "path). Off by default: the run only logs what attention reads "
+                         "and is identical to plain oscar_recent")
+    ap.add_argument("--oscar-refine-hot-thr", type=float, default=1e-3,
+                    help="oscar_refine: a token is hot in a step when its attention mass "
+                         "(max over the query heads of its KV head) exceeds this")
+    ap.add_argument("--oscar-refine-hot-lift", type=float, default=32.0,
+                    help="oscar_refine: token-level hot set: a token is hot when its mean "
+                         "attention mass per (layer, KV head) is this many times the "
+                         "uniform level of the step")
+    ap.add_argument("--oscar-refine-keep", default="off",
+                    choices=["off", "first", "every", "cool", "drop", "topb"],
+                    help="oscar_refine write-side ladder: the K of the hot tokens is "
+                         "served from the refined copy. first: decided once at the "
+                         "first decode step; every: once hot, kept for good; cool: "
+                         "kept while hot, back to the base bits after --oscar-refine-cool "
+                         "quiet steps and served again if hot again; drop: the same but "
+                         "irreversible, as when the finer copy has been freed")
+    ap.add_argument("--oscar-refine-protect", default="none",
+                    choices=["none", "target", "all"],
+                    help="oscar_refine dataset oracle: the K of the tokens the task "
+                         "names comes from the refined copy. RULER: target = the "
+                         "needle holding the answer, all = every needle")
+    ap.add_argument("--oscar-refine-budget", type=int, default=1024,
+                    help="oscar_refine keep=topb: how many tokens the budget holds at the "
+                         "refined width. Nothing is compressed until the quantized part is "
+                         "longer than this; past it the coldest tokens by --oscar-refine-score "
+                         "go to the base bits and a token that heats up again comes back")
+    ap.add_argument("--oscar-refine-score", default="age", choices=["age", "ema", "mass", "pos"],
+                    help="oscar_refine keep=topb: what ranks the tokens once the budget is "
+                         "full. age: time since the token was last hot; ema: its attention "
+                         "mass with an exponential decay whose time scale is "
+                         "--oscar-refine-cool steps (no threshold); pos: the newest "
+                         "positions first, by position and not by reads")
+    ap.add_argument("--oscar-refine-total", type=int, default=0,
+                    help="oscar_refine keep=topb: a total budget instead of a token count: "
+                         "the memory of this many tokens at the base bits (K alone refined). "
+                         "Nothing is compressed up to two thirds of it; past that "
+                         "2 x (total - length) tokens stay refined. 0: off")
+    ap.add_argument("--oscar-refine-demote", default="recover",
+                    choices=["recover", "discard"],
+                    help="oscar_refine keep=topb: discard = a token that lost its place "
+                         "never comes back, as when its refined copy has been freed; "
+                         "recover = it comes back as soon as it is hot again")
+    ap.add_argument("--oscar-refine-cool", type=int, default=256,
+                    help="oscar_refine: quiet steps after which a kept token goes back "
+                         "to the base bits (keep=cool)")
     ap.add_argument("--tq-k-rot", default="d", choices=["d", "none", "token", "channel-rtn"],
                     help="tqkivi K axis: 'd' per-token + head_dim rotation, "
                          "'none' per-channel + LM no rotation, 'token' "
@@ -153,13 +221,15 @@ def main():
     ap.add_argument("--task", default="line_retrieval",
                     choices=["line_retrieval", "ifeval", "longbench",
                              "math500", "gsm8k", "fail_exam", "aime",
-                             "gpqa"])
+                             "gpqa", "ruler_niah"])
     ap.add_argument("--datasets", type=str, nargs="+", default=None,
                     help="longbench dataset names (default: EN16)")
     ap.add_argument("--max-len", type=int, default=32768,
                     help="longbench middle-truncation token budget")
     ap.add_argument("--lines", type=int, nargs="+",
                     default=[100, 200, 300, 400, 500, 600])
+    ap.add_argument("--ruler-length", type=int, default=32768,
+                    help="RULER-NIAH context length (32768/131072)")
     ap.add_argument("--exam", default="multikey",
                     choices=["multikey", "chain", "wordfreq", "advline",
                              "midneedle", "factcover"],
@@ -246,6 +316,10 @@ def main():
     ap.add_argument("--thinking", action="store_true",
                     help="Qwen3 thinking mode (MATH500/1c protocol); "
                          "default is non-thinking")
+    ap.add_argument("--close-think", action="store_true",
+                    help="thinking model without thinking: the chat template opens a "
+                         "<think> block, close it at once so the answer starts in the "
+                         "first generated token")
     ap.add_argument("--dtype", default="bfloat16",
                     choices=["bfloat16", "float16", "float32"],
                     help="model load dtype (default bfloat16)")
@@ -261,7 +335,8 @@ def main():
         gen_over = dict(temperature=args.temperature, top_p=args.top_p,
                         top_k=args.top_k)
     prompter = RawPrompter() if args.no_chat else \
-        ChatPrompter(enable_thinking=args.thinking)
+        ChatPrompter(enable_thinking=args.thinking,
+                     close_think=args.close_think)
 
     tok = AutoTokenizer.from_pretrained(args.model)
     dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16,
@@ -323,6 +398,19 @@ def main():
                      oscar_v_clip=args.oscar_v_clip,
                      oscar_k_bits=args.oscar_k_bits,
                      oscar_v_bits=args.oscar_v_bits,
+                     oscar_refine_bits=args.oscar_refine_bits,
+                     oscar_refine_topk=args.oscar_refine_topk,
+                     oscar_refine_scope=args.oscar_refine_scope,
+                     oscar_refine_apply=args.oscar_refine_apply,
+                     oscar_refine_hot_thr=args.oscar_refine_hot_thr,
+                     oscar_refine_hot_lift=args.oscar_refine_hot_lift,
+                     oscar_refine_keep=args.oscar_refine_keep,
+                     oscar_refine_cool=args.oscar_refine_cool,
+                     oscar_refine_budget=args.oscar_refine_budget,
+                     oscar_refine_score=args.oscar_refine_score,
+                     oscar_refine_total=args.oscar_refine_total,
+                     oscar_refine_demote=args.oscar_refine_demote,
+                     oscar_refine_protect=args.oscar_refine_protect,
                      oscar_clip=args.oscar_clip, oscar_codec=args.oscar_codec, tq_k_rot=args.tq_k_rot, tq_levels=args.tq_levels,
                      read_half_life=args.read_half_life,
                      read_damage=args.read_damage, read_invert=args.read_invert,
@@ -367,6 +455,10 @@ def main():
             num_examples=args.gpqa_num_examples))]
         if args.max_new == 32:
             args.max_new = 32768
+    elif args.task == "ruler_niah":
+        from dartkv.tasks.ruler_niah import RulerNiahTask
+        runs = [(f"L{args.ruler_length}",
+                 RulerNiahTask(length=args.ruler_length))]
     elif args.task == "gsm8k":
         from dartkv.tasks.gsm8k import GSM8KTask
         runs = [("all", GSM8KTask())]
@@ -429,7 +521,8 @@ def main():
                           phase=args.phase,
                           official_config=args.official_config,
                           param_dtype=args.param_dtype,
-                          repeats=args.repeats)
+                          repeats=args.repeats,
+                          protect=args.oscar_refine_protect)
         if args.task == "line_retrieval":
             report["summary"]["lines"] = L
         if args.task == "longbench":

@@ -1,7 +1,10 @@
 """Download IFEval input data (google/IFEval) + wikitext via HF mirror."""
+raise SystemExit("obsolete: nothing is downloaded from Hugging Face here. Datasets and models are "
+                 "fetched from ModelScope and put on disk by hand.")
+
 import os
 
-os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")   # never Hugging Face: local files only, or ModelScope by hand
 
 from huggingface_hub import hf_hub_download  # noqa: E402
 

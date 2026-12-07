@@ -2,10 +2,13 @@
   /home/daodao/anaconda3/envs/dart312/bin/python scripts/download_models.py [name ...]
 Names: qwen3-4b, llama31-8b, wikitext. Default: qwen3-4b wikitext.
 """
+raise SystemExit("obsolete: nothing is downloaded from Hugging Face here. Datasets and models are "
+                 "fetched from ModelScope and put on disk by hand.")
+
 import os
 import sys
 
-os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")   # never Hugging Face: local files only, or ModelScope by hand
 
 from huggingface_hub import snapshot_download  # noqa: E402
 from datasets import load_dataset  # noqa: E402
