@@ -1,7 +1,8 @@
 """GPQA (simple-evals protocol) task.
 
 Matches OpenAI simple-evals `gpqa_eval.py`:
-  - data: gpqa_{diamond,main}.csv from the OpenAI public blob
+  - data: data/gpqa/gpqa_{diamond,main}.csv (nothing is downloaded: the
+    file is on disk, or was put there from ModelScope)
   - rng = random.Random(0); optional rng.sample(num_examples);
     per-example permutation = rng.sample(range(4), 4)
   - prompt: QUERY_TEMPLATE_MULTICHOICE (answer letter on last line)
@@ -21,8 +22,6 @@ B) {B}
 C) {C}
 D) {D}"""
 _ANS_RE = re.compile(r"(?i)Answer[ \t]*:[ \t]*\$?([A-D])\$?")
-_URL = ("https://openaipublic.blob.core.windows.net/simple-evals/"
-        "gpqa_{variant}.csv")
 
 
 class GpqaTask:
@@ -33,8 +32,11 @@ class GpqaTask:
 
         import pandas as pd
         local = os.path.join("data", "gpqa", f"gpqa_{variant}.csv")
-        df = pd.read_csv(local if os.path.exists(local)
-                         else _URL.format(variant=variant))
+        if not os.path.exists(local):
+            raise FileNotFoundError(
+                f"{local} not found: get GPQA ({variant}) from ModelScope and "
+                "save it there")
+        df = pd.read_csv(local)
         examples = [row.to_dict() for _, row in df.iterrows()]
         rng = random.Random(0)
         if num_examples:

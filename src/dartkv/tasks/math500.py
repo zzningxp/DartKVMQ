@@ -17,10 +17,8 @@ every flip of the fixed version was eyeballed on the m100 matrix
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import re
-import shutil
 
 _HERE = pathlib.Path(__file__).resolve().parent
 
@@ -91,14 +89,10 @@ class MATH500Task:
     def __init__(self, data_file: str | None = None):
         p = pathlib.Path(data_file) if data_file else (
             _HERE.parents[2] / "data" / "math500" / "test.jsonl")
-        if not p.exists():  # one-time pull (HuggingFaceH4/MATH-500, ungated,
-            # hf-mirror reachable; same pattern as gsm8k/longbench tasks)
-            os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-            from huggingface_hub import hf_hub_download
-            src = hf_hub_download("HuggingFaceH4/MATH-500", "test.jsonl",
-                                  repo_type="dataset")
-            p.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(src, p)
+        if not p.exists():  # # nothing is fetched from Hugging Face here: data and models come from ModelScope or were put on disk by hand
+            raise FileNotFoundError(
+                f"{p} not found: get MATH-500's test.jsonl from ModelScope "
+                "(HuggingFaceH4/MATH-500) and save it there")
         self.rows = [json.loads(l) for l in p.read_text().splitlines()
                      if l.strip()]
 

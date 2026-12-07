@@ -9,9 +9,12 @@ Design:
 """
 from __future__ import annotations
 
+import gc
 import json
 import os
 import pathlib
+import signal
+import sys
 import time
 
 import torch
@@ -27,6 +30,7 @@ from .methods.pmkvq_official import PmKvqOfficialMethod
 from .methods.tq_kivi import TqKiviMethod
 from .methods.oscar import OscarMethod
 from .methods.oscar_recent import OscarRecentMethod
+from .methods.oscar_refine import OscarRefineMethod
 from .methods.rdkv import RdkvMethod
 from .methods.skvq import SkvqMethod
 from .tasks.line_retrieval import LineRetrievalTask
@@ -76,6 +80,15 @@ def make_method(spec: str, bits: int = 2, group: int = 128, sink: int = 128,
                 oscar_k_clip: float = 0.96, oscar_v_clip: float = 0.92,
                 oscar_k_bits: int | None = None,
                 oscar_v_bits: int | None = None,
+                oscar_refine_bits: int = 3, oscar_refine_topk: int = 256,
+                oscar_refine_scope: str = "kv",
+                oscar_refine_apply: bool = False,
+                oscar_refine_hot_thr: float = 1e-3,
+                oscar_refine_hot_lift: float = 32.0,
+                oscar_refine_keep: str = "off", oscar_refine_cool: int = 256,
+                oscar_refine_budget: int = 1024, oscar_refine_score: str = "age",
+                oscar_refine_total: int = 0, oscar_refine_demote: str = "recover",
+                oscar_refine_protect: str = "none",
                 oscar_k_rot: str = "", oscar_v_rot: str = "",
                 oscar_sink: int = 64, oscar_recent: int = 256,
                 tq_k_rot: str = "d", tq_levels: str = "lm",
@@ -117,6 +130,30 @@ def make_method(spec: str, bits: int = 2, group: int = 128, sink: int = 128,
                                  k_bits=oscar_k_bits, v_bits=oscar_v_bits,
                                  k_rot_path=oscar_k_rot,
                                  v_rot_path=oscar_v_rot)
+    if spec == "oscar_refine":
+        # OSCAR base plus a per-step log of what attention reads. With
+        # refine_apply it is the StrataFlux-KV accuracy path (arXiv
+        # 2611.08363 Sec. 3.3): the top-scoring tokens are re-scored and
+        # re-weighted with a higher-bit copy; nothing is offloaded
+        return OscarRefineMethod(bits=int(bits), n_sink=oscar_sink,
+                                 n_recent=oscar_recent, group=group,
+                                 k_clip=oscar_k_clip, v_clip=oscar_v_clip,
+                                 k_bits=oscar_k_bits, v_bits=oscar_v_bits,
+                                 k_rot_path=oscar_k_rot,
+                                 v_rot_path=oscar_v_rot,
+                                 refine_bits=oscar_refine_bits,
+                                 refine_topk=oscar_refine_topk,
+                                 refine_scope=oscar_refine_scope,
+                                 refine_apply=oscar_refine_apply,
+                                 refine_hot_thr=oscar_refine_hot_thr,
+                                 refine_hot_lift=oscar_refine_hot_lift,
+                                 refine_keep=oscar_refine_keep,
+                                 refine_cool=oscar_refine_cool,
+                                 refine_budget=oscar_refine_budget,
+                                 refine_score=oscar_refine_score,
+                                 refine_total=oscar_refine_total,
+                                 refine_demote=oscar_refine_demote,
+                                 refine_protect=oscar_refine_protect)
     if spec == "oscar":
         # faithful OSCAR reimpl (arXiv 2605.17757): data-driven rotations
         # from calibrate_oscar.py + per-token INT2 + percentile clip.
@@ -230,32 +267,63 @@ def build_prompt(tokenizer, user_text: str,
 build_prompt.add_special_tokens = False
 
 
-_NVML_HANDLE = None
-_THERMAL_WARNED = False
+def _sentence_ends(tokenizer, ids: list) -> list:
+    """Which tokens end a sentence: their text ends with . ? ! or a newline
+    (2026-11-27). Read off the decoded text, not the vocabulary's symbols:
+    a newline is "Ċ" there, and on the thinking model's multikey_3 items,
+    where every needle ends in ".\n", the whole prompt then came out as one
+    sentence of 32,567 tokens that could not go under any cap (found by a
+    dump the same night). Rough on purpose (3.14 and Mr. split too); the
+    method only needs to know where one sentence ends and the next begins."""
+    toks = tokenizer.batch_decode([[i] for i in ids])
+    return [t.endswith("\n") or t.rstrip()[-1:] in (".", "?", "!") for t in toks]
 
 
-def _gpu_temp() -> float:
-    """Physical GPU temp (C) via pynvml; maps CUDA_VISIBLE_DEVICES.
-    Returns -1 if unavailable; callers must treat -1 as 'sensor lost'
-    and say so once (a silent -1 disables thermal pacing invisibly —
-    bug found 2026-11-13 when an in-function import made every call
-    after the first raise UnboundLocalError -> constant -1)."""
-    global _NVML_HANDLE, _THERMAL_WARNED
-    try:
-        import pynvml   # idempotent after first import; must run each call
-        if _NVML_HANDLE is None:
-            pynvml.nvmlInit()
-            idx = int(os.environ.get("CUDA_VISIBLE_DEVICES", "0")
-                      .split(",")[0])
-            _NVML_HANDLE = pynvml.nvmlDeviceGetHandleByIndex(idx)
-        return float(pynvml.nvmlDeviceGetTemperature(
-            _NVML_HANDLE, pynvml.NVML_TEMPERATURE_GPU))
-    except Exception as e:
-        if not _THERMAL_WARNED:
-            _THERMAL_WARNED = True
-            print(f"  [thermal] WARN: GPU temp sensor unavailable "
-                  f"({type(e).__name__}) — pacing disabled", flush=True)
-        return -1.0
+def _checkpoint_path(argv: list | None = None) -> str | None:
+    """<out>/<tag>.partial.json of the run_bench.py process we are in: its
+    --out and --tag are read off sys.argv (2026-11-27). None without them."""
+    argv = sys.argv if argv is None else argv
+
+    def opt(name):
+        for i, a in enumerate(argv):
+            if a == name and i + 1 < len(argv):
+                return argv[i + 1]
+            if a.startswith(name + "="):
+                return a[len(name) + 1:]
+        return None
+    out, tag = opt("--out"), opt("--tag")
+    return os.path.join(out, f"{tag}.partial.json") if out and tag else None
+
+
+def _write_checkpoint(path: str, records: list, info: dict) -> None:
+    """What a run has done so far, for one that is stopped before the end
+    (the user's rule of 2026-11-27: a run whose result can be predicted is
+    stopped, and what it did until then is kept). Over the same file, whole."""
+    if not records:
+        return
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    info = dict({"stopped": None}, **info, done=len(records),
+                acc=sum(bool(r["correct"]) for r in records) / len(records),
+                gen_len=[int(r["n_gen_tokens"]) for r in records])
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump({"summary": info, "records": records}, f, indent=1, default=str)
+    os.replace(tmp, path)
+
+
+def _stop_on_sigterm(path: str, state) -> None:
+    """SIGTERM keeps what is done (path, from state()) and exits with 128 +
+    the signal, as a process that is simply terminated would."""
+    def on_term(signum, frame):
+        try:
+            records, info = state()
+            _write_checkpoint(path, records, dict(info, stopped={
+                "signal": signum, "at": time.strftime("%Y-%m-%d %H:%M:%S")}))
+            print(f"  stopped by signal {signum} after {len(records)} items; "
+                  f"kept in {path}", flush=True)
+        finally:
+            os._exit(128 + signum)
+    signal.signal(signal.SIGTERM, on_term)
 
 
 def run_task(model, tokenizer, task, method_spec: str, n: int,
@@ -264,7 +332,7 @@ def run_task(model, tokenizer, task, method_spec: str, n: int,
              prompter=None, skip_layers: int = 0,
              prefill_raw: bool = True, phase: str = "B",
              official_config: bool = False, param_dtype: str = "fp32",
-             repeats: int = 1):
+             repeats: int = 1, protect: str = "none"):
     device = model.device
     gen_kw = gen_kwargs_for(model.config._name_or_path, gen_over)
     method_kw = method_kw or {}
@@ -276,30 +344,21 @@ def run_task(model, tokenizer, task, method_spec: str, n: int,
         samples = [{**s, "_rep": r} for r in range(repeats) for s in samples]
     records = []
     n_oom = 0
+    n_protect: list[int] = []
     t0 = time.time()
-    # thermal pacing (user 2026-11-13): 400W is the 5090 power floor and
-    # heavy tasks heat the card 31->90C in ~90s, so pace by temperature —
-    # pause at DARTKV_TMAX, resume at DARTKV_TRESUME. A blind duty cycle
-    # (DARTKV_DUTY_WORK/SLEEP) is also honoured if set. All off by default.
-    t_max = float(os.environ.get("DARTKV_TMAX", "0"))
-    t_resume = float(os.environ.get("DARTKV_TRESUME", "0")) or t_max - 8
-    duty_work = float(os.environ.get("DARTKV_DUTY_WORK", "0"))
-    duty_rest = float(os.environ.get("DARTKV_DUTY_SLEEP", "0"))
-    last_duty = time.time()
+    ckpt = _checkpoint_path()
+    if ckpt:
+        _stop_on_sigterm(ckpt, lambda: (records, {
+            "task": task.name, "method": method_spec, "of": len(samples),
+            "wall_s": time.time() - t0}))
+
+    def checkpoint() -> None:
+        if ckpt:
+            _write_checkpoint(ckpt, records, {
+                "task": task.name, "method": method_spec, "of": len(samples),
+                "wall_s": time.time() - t0})
+    last_bits = None
     for i, s in enumerate(samples):
-        if t_max > 0:
-            t = _gpu_temp()
-            if t >= t_max:
-                t_pause = time.time()
-                while t > t_resume:
-                    time.sleep(5)
-                    t = _gpu_temp()
-                print(f"  [thermal] {t_max:.0f}C cap: paused "
-                      f"{time.time() - t_pause:.0f}s, resumed at {t:.0f}C",
-                      flush=True)
-        elif duty_work and time.time() - last_duty >= duty_work:
-            time.sleep(duty_rest)   # blind duty cycle (fallback mode)
-            last_duty = time.time()
         rep = s.get("_rep", 0)
         torch.manual_seed(seed + rep)
         method = make_method(method_spec, **method_kw)
@@ -307,19 +366,51 @@ def run_task(model, tokenizer, task, method_spec: str, n: int,
                                 skip_layers=skip_layers,
                                 prefill_raw=prefill_raw)
         text = prompter(tokenizer, s["prompt"])
+        # let a task's scorer know whether the template opened a <think>
+        # block (RULER: an unclosed block at the cap is an unfinished answer)
+        s["_prompt_tail"] = text[-32:]
+        special = getattr(prompter, "add_special_tokens", True)
+        if protect != "none" and hasattr(task, "protect_spans") \
+                and hasattr(method, "set_protect"):
+            # dataset oracle: the task names the spans whose tokens get the
+            # finer copy; token indices come from the tokenizer's offsets
+            spans = task.protect_spans(s, text, protect)
+            if spans:
+                offs = tokenizer(text, return_offsets_mapping=True,
+                                 add_special_tokens=special)["offset_mapping"]
+                method.set_protect([
+                    i for i, (a, b) in enumerate(offs)
+                    if any(a < e and st < b for st, e in spans)])
+                n_protect.append(sum(1 for a, b in offs
+                                     if any(a < e and st < b
+                                            for st, e in spans)))
         enc = tokenizer(text, return_tensors="pt",
-                        add_special_tokens=getattr(
-                            prompter, "add_special_tokens", True)).to(device)
+                        add_special_tokens=special).to(device)
+        if getattr(method, "refine_evict_sentence", False) \
+                and hasattr(method, "set_sentence_ends"):
+            # which tokens end a sentence: for keeping whole sentences under
+            # the cap (DARTKV_REFINE_EVICT_SENTENCE, 2026-11-27)
+            method.set_sentence_ends(_sentence_ends(tokenizer, enc.input_ids[0].tolist()))
         n_in = enc.input_ids.shape[1]
         try:
             with torch.no_grad():
+                gkw = dict(gen_kw)
                 out = model.generate(**enc, past_key_values=cache,
-                                     max_new_tokens=max_new, **gen_kw)
-        except torch.OutOfMemoryError:
+                                     max_new_tokens=max_new, **gkw)
+        except torch.OutOfMemoryError as e:
             n_oom += 1
             print(f"  [{i + 1}/{n}] CUDA OOM — sample skipped "
-                  f"({n_oom} so far)", flush=True)
-            del cache
+                  f"({n_oom} so far); peak {torch.cuda.max_memory_allocated()
+                                          / 2**30:.1f} GiB, reserved "
+                  f"{torch.cuda.memory_reserved() / 2**30:.1f} GiB; "
+                  f"{str(e).splitlines()[0][:160] if str(e) else e}",
+                  flush=True)
+            # `method` owns the dense K/V buffers, so dropping only `cache`
+            # leaves them alive and empty_cache() cannot reclaim them
+            # (2026-11-23: Llama-8B 32k OOM'd on every sample after the
+            # first because the failed sample's cache stayed resident).
+            del cache, method
+            gc.collect()
             torch.cuda.empty_cache()
             continue
         except RuntimeError as e:  # cublas/SDPA surface OOM as RuntimeError
@@ -328,7 +419,8 @@ def run_task(model, tokenizer, task, method_spec: str, n: int,
             n_oom += 1
             print(f"  [{i + 1}/{n}] CUDA OOM (RuntimeError) — sample skipped "
                   f"({n_oom} so far)", flush=True)
-            del cache
+            del cache, method
+            gc.collect()
             torch.cuda.empty_cache()
             continue
         gen = tokenizer.decode(out[0][n_in:], skip_special_tokens=True)
@@ -348,10 +440,21 @@ def run_task(model, tokenizer, task, method_spec: str, n: int,
                         "gen_text": gen,
                         "prefill_attention": prefill_attention,
                         "chunked_prefill": bool(cache.chunked_prefill), **sc})
+        last_bits = method.bits_report()
+        # Drop every reference to this sample's cache before the next one:
+        # `out.past_key_values` points at the same cache object and `method`
+        # owns the dense K/V buffers, so either reference alone keeps the
+        # whole 32k cache resident through the next prefill (2026-11-23).
+        del out, cache, method
+        gc.collect()
+        torch.cuda.empty_cache()
         if (i + 1) % log_every == 0:
             acc = sum(r["correct"] for r in records) / len(records)
             print(f"  [{i + 1}/{n}] acc={acc:.3f} "
                   f"({time.time() - t0:.0f}s)", flush=True)
+            checkpoint()                         # kept if the run is stopped here
+    if ckpt and os.path.exists(ckpt):
+        os.remove(ckpt)                          # the whole run is saved below
     acc = sum(r["correct"] for r in records) / max(1, len(records))
     summary = {"task": task.name, "method": method_spec,
                "method_kw": method_kw, "n": n, "max_new": max_new,
@@ -369,9 +472,43 @@ def run_task(model, tokenizer, task, method_spec: str, n: int,
     if records and "loose" in records[0]:  # IFEval: loose prompt-level acc
         summary["acc_loose"] = (sum(r["loose"] for r in records)
                                 / max(1, len(records)))
+    if records and "finished" in records[0]:
+        # RULER with a thinking model: acc above is strict (answer after
+        # </think>); finish_rate and gen length show the cost that accuracy
+        # hides when the cap cuts the think block (2026-11-23)
+        gl = sorted(r["n_gen_tokens"] for r in records)
+        summary["acc_loose"] = (sum(r.get("correct_loose", r["correct"])
+                                    for r in records) / len(records))
+        if "partial" in records[0]:
+            # RULER's own score: multi-answer items count by the fraction
+            # of references found; `acc` above is the all-references rate
+            summary["acc_partial"] = (sum(r["partial"] for r in records)
+                                      / len(records))
+        summary["finish_rate"] = sum(r["finished"] for r in records) / len(records)
+        summary["gen_len_median"] = gl[len(gl) // 2]
+        summary["gen_len_p90"] = gl[min(len(gl) - 1, int(0.9 * len(gl)))]
+        summary["n_hit_cap"] = sum(r["n_gen_tokens"] >= max_new
+                                   for r in records)
+        keeps = [k for k in (((r.get("method_stats") or {}).get("refine")
+                             or {}).get("keep") for r in records) if k]
+        if keeps:
+            # cost of the keep ladder / the oracle over the run: what share
+            # of the quantized middle served its K from the refined copy
+            ends = [k["kept_frac_end"] for k in keeps
+                    if k.get("kept_frac_end") is not None]
+            peaks = [k["kept_frac_peak"] for k in keeps
+                     if k.get("kept_frac_peak") is not None]
+            summary["keep"] = {
+                "mode": keeps[-1].get("mode"), "protect": keeps[-1].get("protect"),
+                "protect_tokens_mean": (sum(n_protect) / len(n_protect)
+                                        if n_protect else None),
+                "kept_frac_end": sum(ends) / len(ends) if ends else None,
+                "kept_frac_peak": max(peaks) if peaks else None}
     # last sample's method instance holds the actual run stats (e.g. RDKV
-    # retention/bpe are only known after compression)
-    bits = method.bits_report()
+    # retention/bpe are only known after compression); captured per sample
+    # because the method is now released right after use (2026-11-23).
+    bits = last_bits or {"bpe_k": None, "bpe_v": None,
+                         "fp16_eq_tokens_per_head": None}
     # per-run aggregate bpe from per-sample middle hists (the method is
     # rebuilt per sample, so bits_report() alone reflects ONLY the last
     # sample — a short last sample masks real degradation; found while

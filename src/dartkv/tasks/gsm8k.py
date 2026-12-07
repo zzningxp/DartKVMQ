@@ -6,15 +6,12 @@ Protocol: subsample (first n, deterministic) of the GSM8K test split
 answer (GSM8K official: number after '####'; fall back to the LAST
 number in the generation).
 
-Data: data/gsm8k/test.jsonl ({question, answer-with-CoT}). Populated
-once from the local HF-cache mirror of openai/gsm8k (already on disk
-via hf-mirror, so no network); a ModelScope mirror works too if ever
-needed (search 'gsm8k').
+Data: data/gsm8k/test.jsonl ({question, answer-with-CoT}). Nothing is
+downloaded: the file is on disk, or was put there from ModelScope.
 """
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import re
 
@@ -40,16 +37,10 @@ class GSM8KTask:
     def __init__(self, data_file: str | None = None):
         p = pathlib.Path(data_file) if data_file else (
             _HERE.parents[2] / "data" / "gsm8k" / "test.jsonl")
-        if not p.exists():  # one-time pull from the local HF cache
-            os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-            from datasets import load_dataset
-            ds = load_dataset("openai/gsm8k", "main", split="test")
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with p.open("w") as f:
-                for r in ds:
-                    f.write(json.dumps(
-                        {"question": r["question"], "answer": r["answer"]})
-                        + "\n")
+        if not p.exists():  # # nothing is fetched from Hugging Face here: data and models come from ModelScope or were put on disk by hand
+            raise FileNotFoundError(
+                f"{p} not found: get the GSM8K test split from ModelScope "
+                "(openai/gsm8k) and save it as jsonl lines {question, answer}")
         self.rows = [json.loads(l) for l in p.read_text().splitlines()
                      if l.strip()]
 

@@ -10,7 +10,7 @@ import os
 import sys
 import pathlib
 
-os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")   # never Hugging Face: local files only, or ModelScope by hand
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "1")
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 

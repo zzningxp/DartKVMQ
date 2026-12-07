@@ -100,15 +100,15 @@ def test_detach_restores_sdpa():
 def test_end_to_end_tiny_generate():
     """Tiny Llama + CompressedCache + rdkv: generation must run and the
     compressed cache must be shorter than the prompt."""
-    import os
-    os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
     from transformers import AutoModelForCausalLM, AutoTokenizer
     from dartkv.cache.compressed import CompressedCache
 
+    # the local cache only: nothing is downloaded, tests never touch the network
     name = "hf-internal-testing/tiny-random-LlamaForCausalLM"
-    tok = AutoTokenizer.from_pretrained(name)
+    tok = AutoTokenizer.from_pretrained(name, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.float32,
-                                                 attn_implementation="sdpa")
+                                                 attn_implementation="sdpa",
+                                                 local_files_only=True)
     model.eval()
     prompt = "The quick brown fox jumps over the lazy dog. " * 8
     enc = tok(prompt, return_tensors="pt")

@@ -4,7 +4,7 @@ Usage: python scripts/probe_model.py Qwen/Qwen3-4B
 import os
 import sys
 
-os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")   # never Hugging Face: local files only, or ModelScope by hand
 
 from huggingface_hub import snapshot_download  # noqa: E402
 

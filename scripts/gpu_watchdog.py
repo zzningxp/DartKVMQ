@@ -62,6 +62,12 @@ def load_tasks(manifest: Path) -> list[dict]:
     return json.loads(manifest.read_text())["tasks"]
 
 
+def _pending(tasks: list[dict], started: set, running: dict) -> list[dict]:
+    """Manifest tasks not started yet, in manifest order."""
+    return [t for t in tasks
+            if t["name"] not in started and t["name"] not in running]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
@@ -70,28 +76,13 @@ def main():
     ap.add_argument("--keep-alive", action="store_true")
     args = ap.parse_args()
     manifest = Path(args.manifest)
-    tasks = load_tasks(manifest)
-    pending = [t for t in tasks if not t.get("done")
-               or not (ROOT / t["done"]).exists()]
+    started = {t["name"] for t in load_tasks(manifest)      # finished earlier
+               if t.get("done") and (ROOT / t["done"]).exists()}
     running = {}             # name -> (task, Popen, logfile)
     idle: dict[int, int] = {}
-    known = {t["name"] for t in tasks}
-    started = {t["name"] for t in tasks if t not in pending}
 
-    while pending or running or args.keep_alive:
-        # pick up tasks appended to the manifest since the last poll
-        try:
-            for task in load_tasks(manifest):
-                if task["name"] in known:
-                    continue
-                known.add(task["name"])
-                if task.get("done") and (ROOT / task["done"]).exists():
-                    started.add(task["name"])
-                else:
-                    pending.append(task)
-        except (OSError, ValueError, KeyError):
-            pass
-
+    while running or args.keep_alive or _pending(load_tasks(manifest),
+                                                 started, running):
         for task, proc, log in list(running.values()):
             if proc.poll() is not None:
                 print(f"[watchdog] {task['name']} exited {proc.returncode}",
@@ -104,19 +95,26 @@ def main():
                     path.write_text(str(proc.returncode))
                 del running[task["name"]]
 
-        for task in list(pending):
+        # The queue is re-read every poll and follows the manifest's order,
+        # so tasks can be added, removed or re-ordered while this runs.
+        # One candidate per GPU per poll: an earlier version let every
+        # queued task of an idle GPU bump the idle counter, which skipped
+        # ahead in the queue and could start two jobs on one card.
+        seen = set()
+        for task in _pending(load_tasks(manifest), started, running):
             if not task_ready(task):
                 continue
             gpu = int(task["gpu"])
+            if gpu in seen:
+                continue
+            seen.add(gpu)
             if gpu_busy(gpu):
                 idle[gpu] = 0
                 continue
             idle[gpu] = idle.get(gpu, 0) + 1
             if idle[gpu] < args.idle_polls:
                 continue
-            if task["name"] in started:
-                pending.remove(task)
-                continue
+            started.add(task["name"])
             log_path = ROOT / task["log"]
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log = open(log_path, "a", buffering=1)
@@ -127,8 +125,6 @@ def main():
                                     stderr=subprocess.STDOUT,
                                     start_new_session=True)
             running[task["name"]] = (task, proc, log)
-            started.add(task["name"])
-            pending.remove(task)
             idle[gpu] = 0
             print(f"[watchdog] started {task['name']} on GPU{gpu}: "
                   f"{task['command']}", flush=True)
