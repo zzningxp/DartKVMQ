@@ -1,60 +1,45 @@
-# Unified Benchmark Specification
+# 基准与口径（2026-12-07 更新）
 
-One benchmark suite for **all** methods (RDKV / KVarN / RAQ-MHA / ours / baselines). No per-method benchmarks. Two regimes are covered because the three papers target different ones:
+统一套件：所有方法同一套任务、同一解码、同一判分；比较在**同一显存上限**下进行。
 
-| Regime | What it stresses | Methods that live here |
-|---|---|---|
-| **A. Long-prompt, short-gen** | post-prefill compression quality | RDKV, eviction baselines |
-| **B. Short-prompt, long-gen** | decode-time error accumulation | KVarN, RAQ-MHA, online quant |
+## 长链式推理（贪心解码）
 
-Every method is evaluated on **both** regimes (a quantization method just quantizes the prompt cache too; an eviction method just evicts once post-prefill and appends FP16 during decode — RDKV's Zone-C semantics).
+| 任务 | 题数 | 生成上限 | 备注 |
+|---|---|---|---|
+| MATH500 | 前 20 题（另有 100 题全量档） | 16,384 | `\boxed{}` 判分；也有按生成长度截断重判的口径 |
+| GPQA-Diamond | 前 20 题 | 16,384 | 反例任务：压缩后生成长度未回落 |
+| AIME 2024 | 30 题（另有 10 题子集用于快速迭代） | 32,768 | 当前主任务 |
 
-## Tasks (priority order)
+## 检索与长上下文
 
-### Core (fast iteration, run per commit)
-1. **GSM8K** (subsample 200) — cheap math sanity. Metric: exact-match final number. Greedy. max_new=256.
-2. **MATH500** — 500 problems, `\boxed{}` extraction. Greedy (vLLM-free parity with KVarN's Avg@3 approximated by greedy + note). max_new=4096 (Llama-3.1-8B non-thinking; paper used 8192 for Qwen3 thinking).
-3. **Line-Retrieval** (KVarN App. D protocol, implemented in `src/dartkv/tasks/line_retrieval.py`): L∈{100,200,300,400,500,600} numbered lines (`line i: <10-char code>`), codes uniform over {A..Z}∪{0..9}; query = random line k; template per paper; 100 samples/L; max_new=32; exact match on the **last** 10-char alphanumeric token in the output. Decoding per model preset (Qwen3 non-thinking: temp 0.7/top-p 0.8/top-k 20; Llama-3.1: temp 0.6/top-p 0.9). Alignment targets: KVarN Tab.4 (Qwen3-4B: FP16 100/99/98/98/96/90, KIVI 98/97/88/84/84/74, Hadamard 98/98/91/98/92/83, KVarN 100/99/98/97/97/85; Llama-3.1-8B: FP16 100/99/99/96/93/92, KIVI 98/97/90/84/80/83, KVarN 99/98/98/95/91/89).
-4. **RULER-NIAH subset**: S-NIAH-1/3 + MW-NIAH at 4k/16k/32k, 100 samples each (start 50). Metric: substring accuracy. → regime A.
+| 任务 | 题数 | 缓存上限 | 备注 |
+|---|---|---|---|
+| RULER 32k NIAH | 80 | 2,048 / 4,096 / 8,192 | 官方生成脚本；严格口径（思考块没关算错） |
+| RULER 五类（vt/cwe/fwe/qa） | 100 | 8,192 / 16,384 | fwe 双口径分列 |
+| 行检索、LongBench | 探针 | — | K/V 敏感度归因用，不用于逐出方法对比 |
 
-### Full (alignment + reporting)
-5. **HumanEval** (164, pass@1, execution-graded, greedy). 
-6. **AIME24** (30 problems, Avg@3, temp 0.6/top-p 0.95 for Qwen3-thinking; Llama greedy). max_new=16384. Expensive — run once per method config.
-7. **LongBench subset** (alignment with RDKV): all 16 tasks, official prompts, @budgets {64,128,512,1024}L. Chinese tasks (Zh.QA etc.) included.
-8. **IFEval** (541, strict/loose, greedy, max_new=1280).
+## 模型（权重只从 ModelScope 取，本地路径加载）
 
-Dropped: InfiniteBench (2M-token tasks infeasible on 32GB + low marginal info vs RULER@128k), MultiQA, GPQA (MLA-paper specific, phase 2).
+| 模型 | 角色 |
+|---|---|
+| Qwen3-4B-Thinking-2507 | 长推理与带思考检索（主模型；OSCAR 官方旋转） |
+| Meta-Llama-3.1-8B-Instruct | 检索与五类 |
+| DeepSeek-R1-Distill-Qwen-7B | K/V 归因核验；2-bit 下崩溃，标定待修 |
 
-## Unified reporting axes
+## 引擎与数值口径
 
-Every result row carries:
-- `method`, `model`, `task`, `seed(s)`
-- **Memory axis**: `bpe_k`, `bpe_v` (effective bits per cached element incl. scale/zp metadata, RAQ-MLA Eq.16 accounting) AND `fp16_eq_tokens_per_layer_head` (RDKV budget n). Both reported so budget- and bits-driven methods compare.
-- **Timing** (phase P5 only): TTFT overhead, ms/tok decode.
+- HuggingFace transformers + SDPA，bf16；压缩缓存**反量化成稠密后做注意力**（与打包 kernel 数值等价）。
+- 默认贪心；复现外部方法时用各自论文的采样参数。预填充在完整提示词上做（32k 峰值显存不省，省的是解码期）。
+- 量化布局：OSCAR 官方布局（开头 64 + 最新 256 十六位；中段旋转 + 分位截断 + 128 维一组 INT2），旋转用官方 RotationZoo 文件或 `scripts/calibrate_oscar_official.py` 的移植版。
 
-Fairness rule: methods are compared at **matched memory** (e.g. 2.3 BPE ≈ 7× token budget ≈ …), plus each method's own paper operating point.
+## 显存与比较口径
 
-## Engine & numerics
+- **有效位数**：平均每个缓存元素占多少位（含 scale/zp 元数据），被逐出按 0 位计。
+- **显存上限**：中段缓存最多占多少字节（内部按“2 位单元”折算）；所有方法在同一上限下比较，不按有效位数对齐。
+- 公平规则：同一显存上限、同一种留下精度、同解码、同判分；长度比较一律逐题配对几何平均比 + 95% 区间。
 
-- HuggingFace `transformers==5.20.1`, `attn_implementation="sdpa"`, bf16 compute, `device=cuda:1` (`CUDA_VISIBLE_DEVICES=1`).
-- Compressed caches are **dequantized to bf16 before dense attention** — numerically equivalent to fused-dequant kernels up to fp rounding; this is the accuracy-only phase. Real packed storage is implemented (for BPE accounting + later speed), but attention reads reconstructed tensors.
-- Sampling: greedy everywhere unless stated (deterministic across methods; paper parity runs use the paper's params).
-- Chat template per model's default; task prompts as in each task's official repo.
+## 结果与记录
 
-## Models
-
-| Model | Role | Notes |
-|---|---|---|
-| `meta-llama/Llama-3.1-8B-Instruct` | primary (all three papers use it) | GQA, 32 layers, 8 KV heads, d=128; 128k ctx. Needs HF token (gated). |
-| `Qwen/Qwen3-4B` | secondary (decode-accumulation: thinking mode) | GQA 32/8; KVarN main model; fp16/bf16 ~8GB. |
-| Fallback if Llama gated: `mistralai/Mistral-7B-Instruct-v0.3` or `Qwen/Qwen2.5-7B-Instruct` | RDKV also evaluates Mistral-7B | decide at P0.5 |
-
-## Output format
-
-`results/<date>_<method>_<model>_<task>.json`:
-```json
-{"method":"kvarn-2bit", "model":"...", "task":"math500", "seed":0,
- "bpe_k":2.25, "bpe_v":2.25, "fp16_eq_tokens": null,
- "acc": 0.792, "n": 500, "runtime_s": 1234, "config_hash": "..."}
-```
-Aggregation script produces `results/summary.csv` + markdown tables for docs/status/.
+- 结果 JSON 在 `results/`（不入库）；每条结果记录组名，组名规则见各实验脚本（`scripts/queue_cot.sh` 等）。
+- 进行中的实验与巡检记录：`docs/internal/idea-read-pattern.md`（不入库）。
+- 仓库历史的方法对齐记分牌：`docs/experiments.md`。
