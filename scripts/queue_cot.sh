@@ -122,6 +122,20 @@ for arm_all in "$@"; do
       # (DARTKV_REFINE_EVICT_RULE); the baselines of row 15
       rh2o_*) arm="${arm#rh2o_}"; EVICT="${EVICT}DARTKV_REFINE_EVICT_RULE=h2o " ;;
       rsnapkv_*) arm="${arm#rsnapkv_}"; EVICT="${EVICT}DARTKV_REFINE_EVICT_RULE=snapkv " ;;
+      # emalive_ (2026-12-09 23:15): with a cap and a budget of 0 the decayed
+      #           signal is updated every step (DARTKV_REFINE_EMA_ALWAYS=1), so
+      #           the cap evicts by what is read at the time. Without it, and
+      #           that is how every c<W>_g_log2m group ran, the signal never
+      #           moves after the prefill: the prompt keeps its seeded value,
+      #           every generated token sits at 0, and the cap evicts the
+      #           oldest generated tokens first whatever was read (c8192: the
+      #           oldest run of generated tokens in 29 of 29 AIME items). It
+      #           goes after c<W>_ in the name: the cap prefix sets EVICT afresh.
+      #           Needs the code of 2026-12-09 23:10: before it the first decode
+      #           step raised on a prompt shorter than the window and the log
+      #           was switched off (28 of 30 items of the 12-08 run).
+      #           fast_n30_c8192_emalive_g_log2m -> cot_aime_fast_n30_c8192_emalive_g_log2m
+      emalive_*) arm="${arm#emalive_}"; EVICT="${EVICT}DARTKV_REFINE_EMA_ALWAYS=1 " ;;
       # h2r<P>_ (2026-11-28 12:20): DARTKV_REFINE_H2O_RECENT=0.<P>, the share of the cap the
       #           H2O rule hands to the newest tokens whatever they got (20 by default:
       #           about 409 of the 1728 that the score may choose). With rh2o_ it separates
@@ -138,6 +152,11 @@ for arm_all in "$@"; do
       #           10-item files. Call with COT_N=30: the AIME task has the 30 problems of
       #           2024; fast_n30_c5888_g_log2m -> cot_aime_fast_n30_c5888_g_log2m
       n30_*) arm="${arm#n30_}" ;;
+      # n100_ (2026-12-09 20:40): the same, in the name only. E1's second task
+      #           is the first 100 of MATH500 (paper draft 5.6, table 11): call
+      #           with COT_N=100. fast_n100_kp4096_mass -> cot_fast_n100_kp4096_mass,
+      #           set against the AIME groups of the same arm (fast_n30_)
+      n100_*) arm="${arm#n100_}" ;;
       # gf_ (2026-11-28 21:40): DARTKV_REFINE_EVICT_GEN_FIRST=1, under the cap the tokens
       #           the model generated go before the prompt's. On a long reasoning it
       #           may cost the model its own earlier steps: is a cap that keeps the
@@ -152,6 +171,34 @@ for arm_all in "$@"; do
       skhmax_*) EVICT="${EVICT}DARTKV_REFINE_SIGNAL_KIND=hmax "; arm="${arm#skhmax_}" ;;
       # sknorm_ (2026-12-03 23:5x): the same with K's norm as the signal (paper draft 5.6, E8)
       sknorm_*) EVICT="${EVICT}DARTKV_REFINE_SIGNAL_KIND=knorm "; arm="${arm#sknorm_}" ;;
+      # mn64k_ (2026-12-12 14:3x): the generation cap raised to 65,536. The arm's
+      #           own --max-new 32768 stays in the command and --max-new 65536 is
+      #           appended after it (argparse keeps the last one); nothing else
+      #           changes. The cap control of 12-10 16:34 and 12-12 07:40: of the
+      #           items an evicting group loses, how many are only unfinished.
+      #           Qwen3-4B-Thinking-2507 reads 262,144 positions natively.
+      #           Call with COT_TASK=aime COT_N=30:
+      #           fast_n30_mn64k_kq4096_mass -> cot_aime_fast_n30_mn64k_kq4096_mass
+      #           The AIME groups it is set against were queued with
+      #           DARTKV_REFINE_READLOG=0 (the per-layer reading log off; diagnostic
+      #           only), so the prefix adds it too. Write it after fast_, whose
+      #           variable it extends: fast_n30_mn64k_<arm>.
+      mn64k_*) MX="--max-new 65536"; FAST="${FAST}DARTKV_REFINE_READLOG=0 "; arm="${arm#mn64k_}" ;;
+      # mn32k_ (2026-12-12 17:5x): the same mechanics as mn64k_, at 32,768 and
+      #           for MATH500 (the AIME twin is mn64k_; 4B reads 262,144
+      #           positions natively, 32,768 needs no extra context). Why:
+      #           the items the three-tier rule loses at 16,384 are "answer
+      #           in hand, won't stop" (the AIME Q12 kind: the first answer
+      #           no later than bf16's, then no box to the cap), not the
+      #           verbatim loop (the Q4 kind; none of the 81 cap items of the
+      #           seven done MATH500 groups goes over 20 percent verbatim
+      #           repeat). Of those, how many stop given twice the room.
+      #           No READLOG switch: the MATH500 groups it is set against
+      #           were queued without it. Call with COT_N=100, after n100_:
+      #           n100_mn32k_g_bf16, fast_n100_mn32k_kq4096_mass. Every arm
+      #           of one invocation must carry the prefix (MX is not reset
+      #           between arms).
+      mn32k_*) MX="--max-new 32768"; arm="${arm#mn32k_}" ;;
       *) break ;;
     esac
   done
@@ -235,8 +282,90 @@ for arm_all in "$@"; do
       demote=recover; case "$arm" in *_d) demote=discard ;; esac
       cmd="$base $lite --oscar-refine-keep topb --oscar-refine-budget 100000000 --oscar-refine-total $total --oscar-refine-score $score --oscar-refine-demote $demote --tag $name"
       FAST="DARTKV_REFINE_FLOOR=${FLOOR:-1024} $FAST" ;;
+    kq[0-9]*)
+      # kq<cap>_<score>[_lam<a[_b]>] (2026-12-09 22:00): the unit-price rule
+      # with the signal's initial value of the paper (section 4.2: at the end
+      # of the prefill the read of the prompt's last 64 positions, times 256),
+      # i.e. DARTKV_REFINE_EVICT_PREFILL=64 as every c<W>_ group has it. The
+      # kp groups carry no seeding: a token that was not read while decoding
+      # starts at 0 and goes (4 -> 0, price 0) the moment the quota binds,
+      # the problem statement included. Its own case because the kp one sets
+      # EVICT afresh. Set against the kp group of the same cap and score:
+      # fast_n30_kq4096_mass -> cot_aime_fast_n30_kq4096_mass
+      rest="${arm#kq}"; cap="${rest%%_*}"; rest="${rest#*_}"
+      lamv=""; case "$rest" in
+        *_lam*) lamv="${rest#*_lam}"; score="${rest%%_lam*}" ;;
+        *) score="$rest" ;;
+      esac
+      EVICT="DARTKV_REFINE_EVICT_CAP=$cap DARTKV_REFINE_PRICE=1 DARTKV_REFINE_EVICT_PREFILL=64 "
+      case "$lamv" in "") ;; *) EVICT="${EVICT}DARTKV_REFINE_LAM=${lamv//_/\/} " ;; esac
+      cmd="$base $lite --oscar-refine-keep topb --oscar-refine-score $score --tag $name" ;;
+    kqn[0-9]*)
+      # kqn<cap>_<span>_<score> (2026-12-09 22:00): kq with the neighbourhood
+      # constraint (DARTKV_REFINE_EVICT_SPAN=<span>), against kq of the same
+      # cap and score: fast_n30_kqn4096_45_mass -> cot_aime_fast_n30_kqn4096_45_mass
+      rest="${arm#kqn}"; cap="${rest%%_*}"; rest="${rest#*_}"
+      span="${rest%%_*}"; score="${rest#*_}"
+      EVICT="DARTKV_REFINE_EVICT_CAP=$cap DARTKV_REFINE_PRICE=1 DARTKV_REFINE_EVICT_PREFILL=64 DARTKV_REFINE_EVICT_SPAN=$span "
+      cmd="$base $lite --oscar-refine-keep topb --oscar-refine-score $score --tag $name" ;;
+    kqg[0-9]*)
+      # kqg<cap>_<score>[_lam<a[_b]>] (2026-12-10 08:45): kq with
+      # DARTKV_REFINE_EVICT_GEN_FIRST=1. Under the unit-price rule the
+      # prompt's tokens are then demoted but never dropped while a
+      # generated token is left. On AIME the rule had dropped 80% of the
+      # prompt's middle by the end of an item (cap 4,096), and the groups
+      # that keep the prompt (FIFO) answer 5 more of the 30 than the window
+      # and the SnapKV rule, which drop it. Says whether that is why the
+      # rule trails FIFO at the same quota. Against kq of the same cap and
+      # score: fast_n30_kqg4096_mass -> cot_aime_fast_n30_kqg4096_mass
+      rest="${arm#kqg}"; cap="${rest%%_*}"; rest="${rest#*_}"
+      lamv=""; case "$rest" in
+        *_lam*) lamv="${rest#*_lam}"; score="${rest%%_lam*}" ;;
+        *) score="$rest" ;;
+      esac
+      EVICT="DARTKV_REFINE_EVICT_CAP=$cap DARTKV_REFINE_PRICE=1 DARTKV_REFINE_EVICT_PREFILL=64 DARTKV_REFINE_EVICT_GEN_FIRST=1 "
+      case "$lamv" in "") ;; *) EVICT="${EVICT}DARTKV_REFINE_LAM=${lamv//_/\/} " ;; esac
+      cmd="$base $lite --oscar-refine-keep topb --oscar-refine-score $score --tag $name" ;;
+    kpn[0-9]*)
+      # kpn<cap>_<span>_<score> (2026-12-09 21:10): the unit-price rule with
+      # the neighbourhood constraint (DARTKV_REFINE_EVICT_SPAN=<span>), the
+      # paper side's optional arm against "why not keep contiguous spans":
+      # a token is priced by the hottest token within <span> on both sides,
+      # so the neighbourhood of what is read stays with it. Its own case
+      # because the kp one sets EVICT afresh and would drop a s<span>_ prefix.
+      # Set against the kp group of the same cap and score:
+      # fast_n30_kpn4096_45_mass -> cot_aime_fast_n30_kpn4096_45_mass
+      rest="${arm#kpn}"; cap="${rest%%_*}"; rest="${rest#*_}"
+      span="${rest%%_*}"; score="${rest#*_}"
+      EVICT="DARTKV_REFINE_EVICT_CAP=$cap DARTKV_REFINE_PRICE=1 DARTKV_REFINE_EVICT_SPAN=$span "
+      cmd="$base $lite --oscar-refine-keep topb --oscar-refine-score $score --tag $name" ;;
+    kp[0-9]*)
+      # kp<cap>_<score>[_lam<a[_b]>] (2026-12-08, E2's lambda grid + E3 方案 B):
+      # the unit-price rule (refine_keep=price, paper draft 3 section 4.3,
+      # code 2026-12-06). The quota is <cap> read as 2-bit-token units
+      # (DARTKV_REFINE_EVICT_CAP, the same C as c<W>_); a K@4 copy costs lam
+      # units and the demotion of a token with signal s costs lam*s against
+      # s/2 for dropping it, so lam must stay under 1/3 or the 2-bit tier
+      # never fills (the code's own constraint, oscar_refine.py). lam
+      # defaults to 1/6; variants carry lam<a[_b]> after the score:
+      # fast_n30_kp4096_mass_lam1_4 -> DARTKV_REFINE_LAM=1/4. The E2 grid
+      # runs with COT_TASK=aime COT_N=30 (the queued kp4096/kp2048 pairs of
+      # 12-08 are its lam=1/6 points, queued by hand into the manifest).
+      # Entry point (2026-12-09): run_bench.py's --oscar-refine-keep choices
+      # have no "price", so these groups pass topb and DARTKV_REFINE_PRICE=1,
+      # which oscar_refine.py turns into the unit-price rule; drop the
+      # variable once the choice is in run_bench.py.
+      rest="${arm#kp}"; cap="${rest%%_*}"; rest="${rest#*_}"
+      lamv=""; case "$rest" in
+        *_lam*) lamv="${rest#*_lam}"; score="${rest%%_lam*}" ;;
+        *) score="$rest" ;;
+      esac
+      EVICT="DARTKV_REFINE_EVICT_CAP=$cap DARTKV_REFINE_PRICE=1 "
+      case "$lamv" in "") ;; *) EVICT="${EVICT}DARTKV_REFINE_LAM=${lamv//_/\/} " ;; esac
+      cmd="$base $lite --oscar-refine-keep topb --oscar-refine-score mass --tag $name" ;;
     *) echo "unknown arm $arm" >&2; continue ;;
   esac
+  cmd="$cmd${MX:+ $MX}"                    # set by mn64k_/mn32k_
   if [ "${DRY:-0}" = 1 ]; then echo "$name: $ENVV $HOT$EVICT$FAST$cmd"; continue; fi
   "$PY" - "$GPU" "$name" "$ENVV $HOT$EVICT$FAST$cmd" <<'PYEOF'
 import json, os, pathlib, sys

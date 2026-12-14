@@ -22,7 +22,9 @@ scratch/
 logs/
 results/
 tests/
+# papers/ stays local, EXCEPT the paper repo (submodule, tracked via .gitmodules)
 papers/
 configs/
 # One-off / intermediate scripts (kept locally, not for the repo)
 scripts/temp/
+memory/

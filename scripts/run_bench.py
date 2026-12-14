@@ -130,13 +130,17 @@ def main():
                          "attention mass per (layer, KV head) is this many times the "
                          "uniform level of the step")
     ap.add_argument("--oscar-refine-keep", default="off",
-                    choices=["off", "first", "every", "cool", "drop", "topb"],
+                    choices=["off", "first", "every", "cool", "drop", "topb", "price"],
                     help="oscar_refine write-side ladder: the K of the hot tokens is "
                          "served from the refined copy. first: decided once at the "
                          "first decode step; every: once hot, kept for good; cool: "
                          "kept while hot, back to the base bits after --oscar-refine-cool "
                          "quiet steps and served again if hot again; drop: the same but "
-                         "irreversible, as when the finer copy has been freed")
+                         "irreversible, as when the finer copy has been freed; topb: the "
+                         "--oscar-refine-budget hottest of the quantized part, by "
+                         "--oscar-refine-score; price: the unit-price rule, every token "
+                         "enters kept and past the quota (DARTKV_REFINE_EVICT_CAP) the "
+                         "cheapest of 4->2, 2->0, 4->0 goes (DARTKV_REFINE_LAM)")
     ap.add_argument("--oscar-refine-protect", default="none",
                     choices=["none", "target", "all"],
                     help="oscar_refine dataset oracle: the K of the tokens the task "
