@@ -3,7 +3,7 @@
 
 # 实验记录（按方法组织）
 
-本文件按方法汇总各发表方法的论文数字与我们的复现数字，每个方法下按模型与数据集出表。原始结果全部落在 results/ 目录（math500/、gsm8k/、ifeval/、line_retrieval/、longbench/），对齐目标的原文与笔记见 ROADMAP.md 与 `docs/internal/papers/`（不入库）。
+本文件按方法汇总各发表方法的论文数字与我们的复现数字，每个方法下按模型与数据集出表。原始结果全部落在 results/ 目录（math500/、gsm8k/、ifeval/、line_retrieval/、longbench/），对齐目标的原文与笔记见 ROADMAP.md 与 `papers/pdf/`（不入库）。
 
 统一口径：HF transformers + SDPA；压缩缓存反量化为稠密 bf16 后做注意力（数值等价路径）；除另有说明外均为贪心解码、S/G/R=128 三区布局、K 与 V 同为 2 比特（记作 k2v2，含元数据折合每元素约 2.25 比特）；模型为 Qwen3-4B（镜像下载）与 Llama-3.1-8B-Instruct（本地 /mnt/new1t/models）。
 

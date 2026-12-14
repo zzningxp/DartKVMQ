@@ -69,6 +69,7 @@ from .oscar_recent import OscarRecentMethod
 # a selection that follows >= this many unselected steps counts as a return
 _GAPS = (1, 4, 16, 64, 256, 1024)
 _N_AGE_BINS = 18                     # floor(log2(age)), age in [1, 2**18)
+_PR_AT = (4096, 8192, 16384, 32768)  # context lengths at which `price` counts the prompt's middle
 _AGE_256 = 8                         # first bin with age >= 256
 _Q_LAGS = (1, 16, 64, 256)
 _COUNTERS = ("n", "first", "last", "n_thr", "first_thr", "last_thr")
@@ -159,6 +160,14 @@ class OscarRefineMethod(OscarRecentMethod):
         # `refine_demote` "discard": a token that lost its place never gets
         # it back, as when its refined copy has been freed ("recover": it
         # comes back as soon as it is hot again)
+        # DARTKV_REFINE_PRICE=1 with refine_keep=topb (2026-12-09): the same
+        # as refine_keep=price. It was added for callers whose command line
+        # could not pass "price": run_bench.py's --oscar-refine-keep choices
+        # stopped at topb until 2026-12-10, when the user allowed the change;
+        # the groups queued before that still use it. The quota and lam come
+        # from their variables either way.
+        if refine_keep == "topb" and os.environ.get("DARTKV_REFINE_PRICE", "0") == "1":
+            refine_keep = "price"
         self.refine_keep = refine_keep
         self.refine_cool = int(refine_cool)
         self.refine_budget = int(refine_budget)
@@ -334,6 +343,7 @@ class OscarRefineMethod(OscarRecentMethod):
         self._last_hot = None        # int32 [cap], step a token was last hot
         self._demoted = None         # bool [cap], dropped for good ("drop")
         self._price_hi = 0           # int, the mid window's high-water mark (`price`)
+        self._pr = None              # the prompt's middle under `price`, counted only
         self._keep_peak = None       # most tokens kept in one layer at once
         self._keep_ver = 0           # bumped whenever the kept set may have moved
         self._kept_idx = None        # long, positions of the middle that are kept
@@ -1033,6 +1043,30 @@ class OscarRefineMethod(OscarRecentMethod):
         new[gen & (rank < (n_keep - taken).clamp_min(0))] = False
         return new
 
+    def _pr_mark(self, what: str, i: int, t: int):
+        """The prompt's middle under the unit-price rule, counted only: the
+        rule acted on token `i` at the step where the context is `t` long;
+        keep the first such step over all tokens (`any_demote`, `any_drop`)
+        and the first among the prompt's own tokens (`demote`, `drop`).
+        `what` is "dem" (4 -> 2) or "drop" (4 -> 0 or 2 -> 0)."""
+        pr = self._pr
+        key = "any_" + what
+        if pr[key] is None:
+            pr[key] = t
+        if self.n_sink <= i < self._t_prompt and pr[what] is None:
+            pr[what] = t
+
+    def _pr_counts(self, live4: torch.Tensor, ev: torch.Tensor, lo: int, hi: int):
+        """The prompt's middle [lo, min(prompt length, hi)) at a step: how
+        many of its tokens hold a 4-bit copy, a 2-bit one, or are gone. None
+        while none of the prompt has left the recent window."""
+        hp = min(self._t_prompt, hi)
+        if hp <= lo:
+            return None
+        n4 = int(live4[lo:hp].sum())
+        gone = int(ev[lo:hp].sum())
+        return [n4, hp - lo - n4 - gone, gone]
+
     def _evict_now(self, new: torch.Tensor, count=None):
         """Evict the positions where `new` [t] is True, protected positions
         excepted. `count`: how many of them are new, when the caller knows;
@@ -1349,7 +1383,13 @@ class OscarRefineMethod(OscarRecentMethod):
         elif mode == "topb":
             last = self._last_hot
             last[:n] = torch.where(hot, step, last[:n])
-            lo, hi = self.n_sink, t - self.n_recent     # the quantized part
+            # hi is negative while the context is shorter than sink + window
+            # (a prompt shorter than the window): arange and the slices below
+            # need it at lo. Found 2026-12-09: with DARTKV_REFINE_EMA_ALWAYS=1
+            # the first step raised and the run went on with the log switched
+            # off (28 of 30 AIME items); with demote=discard the negative slice
+            # marked nearly every position as discarded
+            lo, hi = self.n_sink, max(t - self.n_recent, self.n_sink)   # the quantized part
             keep.zero_()                     # sink and recent window are raw
             n_keep = min(self.refine_budget, max(hi - lo, 0))
             if self.refine_total:
@@ -1412,13 +1452,61 @@ class OscarRefineMethod(OscarRecentMethod):
                 add = self._read_at_distance(add, t)
             e = self._ema
             e[:n] = self.refine_decay * e[:n] + add   # weak reads count too
-            lo, hi = self.n_sink, t - self.n_recent   # the quantized part
-            keep[max(lo, min(self._price_hi, hi)):hi] = True   # what just left the window enters kept
+            # hi is negative while the context is shorter than sink + window
+            # (a prompt shorter than the window). It used to be the stop of
+            # the slice here, counting from the end: with a seal batch the
+            # tokens sealed ahead of the window were served quantized while
+            # still inside it (found 2026-12-09 on AIME: the outputs left the
+            # all-K@4 reference at 340 to 590 tokens). Until 2026-12-10 it
+            # still was the stop of the live middle and of the loop bound
+            # below. With a sink under 8 the loop already runs while hi is
+            # negative, and on a small quota the middle it made, counting
+            # from the end, was over the quota: tokens were dropped three
+            # steps before the window overflowed (found on the small model;
+            # every run so far has a sink of 64, where the loop starts only
+            # once hi is positive, and nothing was dropped). At lo the
+            # middle is empty
+            lo, hi = self.n_sink, max(t - self.n_recent, self.n_sink)   # the quantized part
+            if hi > lo:
+                keep[max(lo, min(self._price_hi, hi)):hi] = True   # what just left the window enters kept
             self._price_hi = hi
             keep[:t] &= ~ev[:t]                       # the gone stay gone
             units_cap = 2 * (self.refine_evict_cap - self.n_sink - self.n_recent)
             live_mid = torch.zeros(t, dtype=torch.bool, device=dev)
             inf = float("inf")
+            # DARTKV_REFINE_EVICT_SPAN=s with the unit-price rule (2026-12-09):
+            # the neighbourhood constraint, the same switch as under a cap.
+            # A token is priced by the hottest token within s on both sides,
+            # so what is next to a token that is read stays as long as that
+            # token does: its neighbourhood goes (one token at a time, ties
+            # by position) only after every token s + 1 away from all that
+            # is hot. The quota and the three actions are the same. 0: each
+            # token by its own signal, the rule as it was
+            span = self.refine_evict_span
+            pe = e[:t] if span <= 0 else torch.nn.functional.max_pool1d(
+                e[:t].view(1, 1, -1), 2 * span + 1, 1, span).view(-1)
+            if self._pr is None:
+                # The prompt's middle, counted only (2026-12-09): the step of
+                # the first demotion and the first drop, over all tokens and
+                # among the prompt's tokens, and what its tokens hold at the
+                # end and at a few lengths of the context. Nothing here
+                # feeds back into the rule.
+                self._pr = {"dem": None, "drop": None, "any_dem": None,
+                            "any_drop": None, "end": None, "at": {}}
+            # DARTKV_REFINE_EVICT_GEN_FIRST=1 with the unit-price rule
+            # (2026-12-10): what the prompt holds cannot be had again, so
+            # while a generated token of the middle is still there 2 -> 0
+            # and 4 -> 0 take generated tokens only; the prompt is demoted
+            # like any other and so stays at the base bits, as under the
+            # cap, where the generated tokens go before the prompt. Once
+            # every generated token is gone the prompt is priced again, so
+            # a prompt longer than the quota still fits; so is a middle
+            # made of the prompt alone. The reason to ask: on AIME (cap
+            # 4,096) the rule had dropped 80% of the prompt's middle by the
+            # end of an item, and the groups that keep the prompt answer 5
+            # more of the 30 than the window and the SnapKV rule, which
+            # drop it
+            gen = self._gen_first(torch.arange(t, device=dev))
             for _ in range(2 * (hi - lo) + 16):       # a step adds 3 units; hard stop
                 live_mid[lo:hi] = True
                 live_mid[:t] &= ~ev[:t]               # refresh: the loop evicts as it goes
@@ -1428,10 +1516,13 @@ class OscarRefineMethod(OscarRecentMethod):
                 if 3 * n4 + 2 * n2 <= units_cap:
                     break
                 can4 = self.refine_floor == 0 or n4 > self.refine_floor
-                s4 = e[:t].masked_fill(~kept, inf)
+                s4 = pe.masked_fill(~kept, inf)
                 i4 = int(s4.argmin())
                 v4 = float(s4[i4]) if can4 else inf
-                s2 = e[:t].masked_fill(~(live_mid & ~keep[:t]), inf)
+                s2 = pe.masked_fill(~(live_mid & ~keep[:t]), inf)
+                gen_live = gen is not None and bool(live_mid[gen].any())
+                if gen_live:
+                    s2.masked_fill_(~gen, inf)        # the generated tokens go first
                 i2 = int(s2.argmin())
                 v2 = float(s2[i2])
                 if v4 == inf and v2 == inf:
@@ -1439,21 +1530,30 @@ class OscarRefineMethod(OscarRecentMethod):
                 p42 = self.refine_lam * v4            # lam < 1/3: demote beats drop
                 p40 = v4 / 3.0
                 p20 = v2 / 2.0
-                if v4 < inf and p40 <= p20 and p40 <= p42:
+                if (v4 < inf and p40 <= p20 and p40 <= p42
+                        and (not gen_live or bool(gen[i4]))):
                     keep[i4] = False                  # 4 -> 0, 3 units, never back
                     if dem is not None:
                         dem[i4] = True
                     gone = torch.zeros(t, dtype=torch.bool, device=dev)
                     gone[i4] = True
                     self._evict_now(gone)
+                    self._pr_mark("drop", i4, t)
                 elif v4 < inf and p42 <= p20:
                     keep[i4] = False                  # 4 -> 2, 1 unit
                     if dem is not None:
                         dem[i4] = True
+                    self._pr_mark("dem", i4, t)
                 else:
                     gone = torch.zeros(t, dtype=torch.bool, device=dev)
                     gone[i2] = True
                     self._evict_now(gone)             # 2 -> 0, 2 units
+                    self._pr_mark("drop", i2, t)
+            live4 = keep[:t] & ~ev[:t]
+            for L in _PR_AT:                          # the prompt's middle at a few lengths
+                if t >= L and L not in self._pr["at"]:
+                    self._pr["at"][L] = self._pr_counts(live4, ev[:t], lo, hi)
+            self._pr["end"] = self._pr_counts(live4, ev[:t], lo, hi)
         elif mode in ("cool", "drop"):
             last = self._last_hot
             last[:n] = torch.where(hot, step, last[:n])
@@ -2094,6 +2194,15 @@ class OscarRefineMethod(OscarRecentMethod):
                 "evicted_end": e / t if t else None,
                 "resident_avg": (float(self._res_sum) / self._res_n
                                  if self._res_n else None)}
+            if self._pr is not None:
+                # the unit-price rule: what became of the prompt's middle
+                out["refine"]["evict"]["prompt"] = {   # mid: the prompt's tokens counted
+                    "mid": sum(self._pr["end"]) if self._pr["end"] is not None else 0,
+                    "end": self._pr["end"],
+                    "first_demote": self._pr["dem"], "first_drop": self._pr["drop"],
+                    "any_first_demote": self._pr["any_dem"],
+                    "any_first_drop": self._pr["any_drop"],
+                    "at": self._pr["at"]}
         dump_dir = os.environ.get("DARTKV_REFINE_DUMP")
         if dump_dir and (self._rec or self._tok is not None):
             out["refine"]["dump"] = self.dump(dump_dir)

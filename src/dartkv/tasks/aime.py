@@ -15,6 +15,7 @@ _TEMPLATE = (
 )
 _BOX_RE = re.compile(r"\\boxed\{([^{}]*)\}")
 _NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_DOT_ZERO_RE = re.compile(r"\.0+$")
 _ANS_RE = re.compile(r"final answer|answer is")
 
 
@@ -77,7 +78,10 @@ class AimeTask:
             else:
                 pred_raw = generated_text.split(".")[0]
         nums = _NUM_RE.findall(pred_raw)
-        pred = nums[-1].rstrip(".0") if nums else pred_raw
+        # only a trailing ".0" comes off ("540.0" -> "540"). rstrip(".0") also
+        # took real zeros ("540" -> "54") and scored a right answer wrong on
+        # every integer ending in 0 (found 2026-12-12)
+        pred = _DOT_ZERO_RE.sub("", nums[-1]) if nums else pred_raw
         try:                                   # fallback text may be
             pred = str(int(float(pred)))       # non-numeric (crashed the
         except (ValueError, TypeError):        # 2026-11-16 sampled runs)
